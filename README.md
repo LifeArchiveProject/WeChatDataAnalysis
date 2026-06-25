@@ -12,6 +12,7 @@
     <img src="https://img.shields.io/badge/Python-3776AB?logo=Python&logoColor=white" alt="Python" />
     <img src="https://img.shields.io/badge/Vue.js-4FC08D?logo=Vue.js&logoColor=white" alt="Vue.js" />
     <img src="https://img.shields.io/badge/SQLite-003B57?logo=SQLite&logoColor=white" alt="SQLite" />
+    <p><b>本项目推荐</b>：如果你需要 QQ 侧的数据解密、分析或年度总结类工具，欢迎体验 <a href="https://github.com/H3CoF6/WeQ">H3CoF6/WeQ</a>；WeQ 作者也是本项目开发成员之一，更方便大家信任和了解其维护背景。</p>
 </div>
 
 ## 界面预览
@@ -39,16 +40,6 @@
     <td colspan="2" align="center"><img src="frontend/public/Contact.png" alt="联系人导出" width="800"/></td>
   </tr>
 </table>
-
-## 使用指南
-
-### 获取解密密钥
-
-在使用本工具之前，您需要先获取微信数据库的解密密钥。推荐使用以下工具：
-
-**wx_key** (推荐)
-   - 项目地址: https://github.com/ycccccccy/wx_key
-   - 支持获取微信 4.x 数据库密钥
 
 ## 安全说明
 
