@@ -81,6 +81,12 @@ macOS 版本不会从微信进程提取数据库密钥。应用检测到 Mac 后
 
 已经由本项目解密并归档的数据，迁移后可直接离线查看；只有连接 Mac 上微信原始 WCDB 做实时读取时才需要手动填写数据库密钥。
 
+## macOS 桌面端
+
+公开发布流程目前仅生成 Windows 安装包。macOS 构建依赖未公开的完整性模块源码，维护者恢复受控源码后仍可在本地执行 `npm run dist:mac`；公共 GitHub Actions 不会尝试读取或发布该源码。
+
+内置 Mac 原生资源的来源、哈希、修改内容和许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
 ## 安全说明
 
 **重要提醒**:
