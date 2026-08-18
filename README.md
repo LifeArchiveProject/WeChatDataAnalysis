@@ -59,49 +59,6 @@
 
 > Excel 格式生成 `.xlsx` 文件；聊天记录、朋友圈和收藏会将对应格式文件与必要资源一起打包为 ZIP。
 
-### Windows 微信原生语音转文字（固定版本）
-
-项目正在接入一条仅面向 Windows x64 固定版本的微信原生语音转文字路径。底层固定 hook 与适配器此前已用两条不同会话中尚无转写缓存的语音完成真实产品链路验收；本次融合进 native-core 的签名制品已经完成构建、离线验证和交付门禁，但仍须在全新微信进程中重新完成产品 E2E 后，才能作为正式兼容性证明。它调用微信客户端内部的在线 ASR 流程（在线检查、音频上传和结果轮询），不是离线识别，也不会把微信内部接口包装成独立的本地模型服务；可用性、网络访问和账号状态仍受微信客户端及其在线服务约束。
-
-这条路径按账号、会话和消息标识直接发起请求，设计目标是不打开目标聊天、不定位语音气泡，也不需要人工点击“转文字”。运行时仍必须保持微信客户端已启动并登录，且当前登录账号必须与正在读取的数据账号一致。目前只允许精确匹配以下客户端构建：
-
-- 微信 `4.1.12.26`（Windows x64）
-
-主操作不会在原生路径失败或不可用时自动回退到 Whisper，避免用户在不知情时切换识别来源。成功结果以**明文**持久化到账号目录的 `_cache/native_voice_transcripts.sqlite3`；需要按本地聊天数据同等敏感级别保护、备份或删除该文件。
-
-远端 hook 与固定版本适配器已编入现有签名的 `wechatdb_client.dll`，控制器由 `wechatdb_broker.exe` 持有；每次开始、轮询和关闭任务都经过 native-core 会话与一次性 nonce，并继承该 DLL 已有的数据库读取授权，不再要求单独的 `native-asr` 在线授权。该能力仍受 DLL 签名、固定构建有效期和目标微信版本校验约束，也不再分发独立 hook 或明文 Python controller。
-
-原生 hook 首次使用后会随当前微信进程驻留，直到微信完全退出，目的是避免微信异步回调落入已经卸载的 DLL。不要在同一微信进程内尝试卸载或重复注入；如果 bridge 已经加载后又重启了本项目后端，必须先完全退出并重新启动微信，再使用原生转写。
-
-### 本地语音转文字（Whisper）
-
-聊天页可以在保留原语音播放的同时，按需将语音识别为中文；HTML、JSON、TXT 和 Excel 导出也可以选择把转写文字与原语音一起写入归档。转写结果按账号、消息 ID、音频内容和模型缓存在账号目录的 `_cache/voice_transcripts.sqlite3`，重复查看或导出不会再次识别。
-
-该能力是可选依赖，从源码运行时安装：
-
-```powershell
-uv sync --no-editable --extra voice-transcription
-```
-
-默认配置使用 CPU、`medium` 模型和中文识别，并且不会自动联网下载模型。推荐提前下载模型并指定本地目录：
-
-```powershell
-$env:WECHAT_TOOL_WHISPER_MODEL = 'D:\models\faster-whisper-medium'
-$env:WECHAT_TOOL_WHISPER_DEVICE = 'cpu'
-$env:WECHAT_TOOL_WHISPER_COMPUTE_TYPE = 'int8'
-```
-
-也可以明确允许首次识别时下载模型，此操作会访问 Hugging Face，模型文件较大：
-
-```powershell
-$env:WECHAT_TOOL_WHISPER_MODEL = 'medium'
-$env:WECHAT_TOOL_WHISPER_ALLOW_DOWNLOAD = '1'
-```
-
-使用 NVIDIA GPU 时可改为 `WECHAT_TOOL_WHISPER_DEVICE=cuda` 和 `WECHAT_TOOL_WHISPER_COMPUTE_TYPE=float16`。设置 `WECHAT_TOOL_WHISPER_ENABLED=0` 可以完全关闭该能力。隐私模式导出始终禁用语音转写，不会把语音内容写入归档。
-
-应用设置页也可以选择 CPU 或 NVIDIA GPU。GPU 探测、CUDA 初始化失败自动回退 CPU，以及 RTX 5060 验收步骤见 [RTX 5060 faster-whisper CUDA 验收说明](docs/rtx5060-faster-whisper-gpu.md)。
-
 ## 安全说明
 
 **重要提醒**:
