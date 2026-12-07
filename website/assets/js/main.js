@@ -3,7 +3,7 @@
 import { drawCard, drawMask, CW } from "./card.js";
 import { initCompare } from "./compare.js?v=9db8175ff3c0";
 import { initShell } from "./shell.js?v=2ecd34881f36";
-import { watchReleaseNotes } from "./release-notes.js?v=ca96dd18dbeb";
+import { watchReleaseNotes } from "./release-notes.js?v=36cc25263008";
 
 const d = document;
 const $ = (s, r = d) => r.querySelector(s);
@@ -312,7 +312,7 @@ initShell();
     const [, mm, dd] = latest.date.split("-").map(Number);
     $("b", a).textContent = `${mm} 月 ${dd} 日`;
     a.setAttribute("aria-label", `更新日志，最近一次更新在 ${mm} 月 ${dd} 日（${latest.version}）`);
-  });
+  }, undefined, { limit: 1, nonEmpty: true });
 }
 
 /* ═════════ 8. 页面隐藏时给 <html> 挂 .is-hidden，开场主按钮的 CSS 动画跟着停（开场卡的倾斜与扫光在第 0 节自己管） ═════════ */

@@ -3,7 +3,7 @@
    扁平约定照旧：纯色 / 平滑渐变色块、1px 细线、圆角 4 / 6 / 8px，不用投影与滤镜；深色规则紧跟浅色规则，以 :root[data-theme="dark"] 开头。
    内容一律铺开：每个版本的全部变化直接列出，不折叠、不弹层；筛选只是隐藏不符合的条目。 */
 
-.cl { padding-top: var(--nav); }
+.cl { padding-top: var(--nav); padding-bottom: clamp(64px, 10svh, 120px); }
 
 /* ───────── 标题区：左边大标题 + 一句说明，右边三项计数（版本 / 变化 / 最近更新） ───────── */
 .cl-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 20px 48px; padding: clamp(40px, 8svh, 88px) 0 clamp(22px, 4svh, 36px); }
@@ -46,7 +46,8 @@
 :root[data-theme="dark"] .seg .ty--feature { background: #6fe3bf; } :root[data-theme="dark"] .seg .ty--improve { background: #7cbcff; } :root[data-theme="dark"] .seg .ty--fix { background: #ffb27a; }
 
 /* ───────── 时间线：每个版本一行两栏——左栏版本号、日期、平台、条数（桌面吸顶，跟着这一版走）；右栏全部变化，一条一行 ───────── */
-.cl-list { padding: 8px 0 clamp(64px, 10svh, 120px); }
+.cl-list { padding: 8px 0 0; transition: opacity .15s; }
+.cl-list.is-loading { opacity: .55; pointer-events: none; }
 .rel { display: grid; grid-template-columns: clamp(180px, 18vw, 240px) minmax(0, 1fr); column-gap: clamp(28px, 4vw, 64px); }
 .rel[hidden] { display: none; }
 .rel__h { position: sticky; top: calc(var(--nav) + var(--bar, 58px) + 24px); align-self: start; padding: 28px 0 24px; }
@@ -67,11 +68,23 @@
 .rel__c li[hidden] { display: none; }
 .rel__c li .ty { margin-top: 3px; }
 .rel__c li span:last-child { min-width: 0; }
-.cl-empty { padding: 56px 0; text-align: center; font-size: 14.5px; color: var(--ink-3); }
-.cl-empty[hidden] { display: none; }
+.cl-status, .cl-empty { padding: 56px 0; text-align: center; font-size: 14.5px; color: var(--ink-3); }
+.cl-status[hidden], .cl-empty[hidden] { display: none; }
 /* 深色 */
 /* 时间线节点的空心圆：底色跟页面底走（变量已处理），描边换成深色下能看见的浅墨 */
 :root[data-theme="dark"] .rel__c::before { border-color: var(--ink-4); }
+
+/* ───────── 分页导航：与筛选条同一套扁平边界，左范围计数，右页码与上下页 ───────── */
+.cl-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; padding-top: 24px; border-top: 1px solid var(--line); }
+.cl-pager[hidden] { display: none; }
+.cl-pager__info { font: 500 13px/1.4 var(--cjk); font-variant-numeric: tabular-nums; color: var(--ink-3); }
+.cl-pager__nav { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.cl-pager__btn { display: inline-flex; align-items: center; justify-content: center; min-width: 32px; height: 32px; padding: 0 10px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--paper); font: 500 13px/1 var(--lat); font-variant-numeric: tabular-nums; color: var(--ink-2); white-space: nowrap; transition: background-color .2s, color .2s, border-color .2s; }
+.cl-pager__btn:hover:not([disabled]):not([aria-current="page"]) { background: var(--fill); color: var(--ink); }
+.cl-pager__btn[aria-current="page"] { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
+.cl-pager__btn[disabled] { opacity: .38; cursor: default; }
+.cl-pager__step { padding: 0 12px; font-family: var(--cjk); }
+.cl-pager__gap { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 32px; font: 500 13px/1 var(--lat); color: var(--ink-4); user-select: none; }
 
 /* ───────── 窄屏 ───────── */
 @media (max-width: 900px) {
@@ -91,4 +104,9 @@
   .seg button { flex: 1; justify-content: center; padding: 0 6px; font-size: 13px; }
   .seg button i { display: none; }
   .rel__c li { gap: 10px; font-size: 14px; }
+  .cl-pager { flex-direction: column; justify-content: center; text-align: center; padding-top: 20px; }
+  .cl-pager__nav { justify-content: center; }
+  .cl-pager__btn { min-width: 30px; height: 30px; padding: 0 8px; font-size: 12.5px; }
+  .cl-pager__step { padding: 0 10px; }
+  .cl-pager__gap { width: 18px; height: 30px; }
 }
