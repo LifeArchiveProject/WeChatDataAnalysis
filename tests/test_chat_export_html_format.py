@@ -59,6 +59,21 @@ class TestChatExportHtmlFormat(unittest.TestCase):
             svc._native_text(native_integrity, "runtime_js"),
         )
 
+    def test_html_export_resolves_static_assets_without_a_frontend_build(self):
+        svc = self._reload_export_modules()
+        with TemporaryDirectory() as td:
+            root = Path(td)
+            public = root / "frontend" / "public"
+            mapping = public / "wxemoji" / "wechat-emojis.json"
+            mapping.parent.mkdir(parents=True)
+            mapping.write_text('{"[微笑]": "Expression_1@2x.png"}', encoding="utf-8")
+
+            with (
+                patch.object(svc, "__file__", root / "src" / "wechat_decrypt_tool" / "chat_export_service.py"),
+                patch.dict(os.environ, {"WECHAT_TOOL_UI_DIR": ""}),
+            ):
+                self.assertEqual(svc._resolve_ui_public_dir(), public.resolve())
+
     def _seed_contact_db(self, path: Path, *, account: str, username: str) -> None:
         conn = sqlite3.connect(str(path))
         try:
