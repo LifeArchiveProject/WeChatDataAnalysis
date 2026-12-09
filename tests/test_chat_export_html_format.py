@@ -9,8 +9,11 @@ import sys
 import unittest
 import zipfile
 import importlib
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -300,6 +303,7 @@ class TestChatExportHtmlFormat(unittest.TestCase):
         username: str,
         transcribe_voice: bool = False,
         export_format: str = "html",
+        privacy_mode: bool = False,
     ):
         job = manager.create_job(
             account=account,
@@ -317,7 +321,7 @@ class TestChatExportHtmlFormat(unittest.TestCase):
             output_dir=None,
             allow_process_key_extract=False,
             download_remote_media=False,
-            privacy_mode=False,
+            privacy_mode=privacy_mode,
             file_name=None,
             transcribe_voice=transcribe_voice,
         )
@@ -647,6 +651,83 @@ class TestChatExportHtmlFormat(unittest.TestCase):
                     os.environ.pop("WECHAT_TOOL_DATA_DIR", None)
                 else:
                     os.environ["WECHAT_TOOL_DATA_DIR"] = prev_data
+
+    def test_exports_preserve_quote_originals_and_seconds(self):
+        account = "wxid_test"
+        username = "wxid_friend"
+        first_ts = 1735689612
+        second_ts = first_ts + 1
+        multiline_quote = "可以改到周六\n第二行 & <补充>"
+        fixtures = [
+            (12, 1, first_ts, "收到", username, "测试好友", "收到"),
+            (13, 2, second_ts, "可以", account, "我", multiline_quote),
+        ]
+        first_time = datetime.fromtimestamp(first_ts).strftime("%Y-%m-%d %H:%M:%S")
+        second_time = datetime.fromtimestamp(second_ts).strftime("%Y-%m-%d %H:%M:%S")
+
+        with TemporaryDirectory() as td, patch.dict(os.environ, {"WECHAT_TOOL_DATA_DIR": td}):
+            account_dir = self._prepare_account(Path(td), account=account, username=username)
+            table = "msg_" + hashlib.md5(username.encode()).hexdigest()
+            with sqlite3.connect(account_dir / "message_0.db") as conn:
+                for local_id, sender_id, timestamp, reply, author, name, original in fixtures:
+                    xml = (
+                        f"<msg><appmsg><type>57</type><title>{reply}</title><refermsg>"
+                        f"<type>1</type><fromusr>{author}</fromusr><displayname>{name}</displayname>"
+                        f"<content><![CDATA[{original}]]></content></refermsg></appmsg></msg>"
+                    )
+                    conn.execute(
+                        f"INSERT INTO {table} VALUES (?, ?, 49, ?, ?, ?, ?, NULL)",
+                        (local_id, 1000 + local_id, local_id, sender_id, timestamp, xml),
+                    )
+
+            svc = self._reload_export_modules()
+            for export_format, suffix in [("html", "html"), ("json", "json"), ("txt", "txt"), ("excel", "xlsx")]:
+                for privacy_mode in (False, True):
+                    with self.subTest(export_format=export_format, privacy_mode=privacy_mode):
+                        job = self._create_job(
+                            svc.CHAT_EXPORT_MANAGER,
+                            account=account,
+                            username=username,
+                            export_format=export_format,
+                            privacy_mode=privacy_mode,
+                        )
+                        self.assertEqual(job.status, "done", msg=job.error)
+                        with zipfile.ZipFile(job.zip_path) as archive:
+                            path = next(name for name in archive.namelist() if name.endswith(f"/messages.{suffix}"))
+                            payload = archive.read(path)
+
+                        if export_format == "excel":
+                            with zipfile.ZipFile(io.BytesIO(payload)) as workbook:
+                                xml = ElementTree.fromstring(workbook.read("xl/worksheets/sheet1.xml"))
+                            rows = [[cell.findtext(".//{*}t", "") for cell in row] for row in xml.findall(".//{*}row")]
+                            self.assertEqual(rows[0][-2:], ["引用发送者", "引用内容"])
+                            self.assertEqual(rows[-2][1], first_time)
+                            self.assertEqual(rows[-1][1], second_time)
+                            self.assertEqual(rows[-2][-2:], ["", ""] if privacy_mode else ["测试好友", "收到"])
+                            self.assertEqual(rows[-1][-2:], ["", ""] if privacy_mode else ["我", multiline_quote])
+                        else:
+                            content = payload.decode("utf-8-sig")
+                            if privacy_mode:
+                                self.assertNotIn("收到", content)
+                                self.assertNotIn("第二行", content)
+                            if export_format == "json":
+                                first, second = json.loads(content)["messages"][-2:]
+                                self.assertEqual((first["createTime"], second["createTime"]), (first_ts, second_ts))
+                                self.assertEqual(first.get("quoteContent", ""), "" if privacy_mode else "收到")
+                                self.assertEqual(second.get("quoteContent", ""), "" if privacy_mode else multiline_quote)
+                            elif export_format == "html":
+                                for timestamp in (first_time, second_time):
+                                    self.assertIn(f'datetime="{timestamp.replace(" ", "T")}">{timestamp[-8:]}</time>', content)
+                                if not privacy_mode:
+                                    self.assertIn('whitespace-pre-wrap">收到</span>', content)
+                                    self.assertIn("可以改到周六", content)
+                                    self.assertIn("第二行 &amp; &lt;补充&gt;", content)
+                            else:
+                                self.assertIn(f"[{first_time}]", content)
+                                self.assertIn(f"[{second_time}]", content)
+                                if not privacy_mode:
+                                    self.assertIn("收到 [引用 测试好友：收到]", content)
+                                    self.assertIn(f"可以 [引用 我：{multiline_quote}]", content)
 
     def test_html_export_keeps_voice_bubble_when_audio_file_missing(self):
         with TemporaryDirectory() as td:
