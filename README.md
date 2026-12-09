@@ -167,7 +167,7 @@ npm run dev
 
 #### 单独启动后端 API 服务
 
-安装后端依赖后，在项目根目录运行。该命令会下载或复用当前源码固定的公开运行时，校验通过后启动 API。仅启动 API 时无需安装桌面或前端的 npm 依赖。
+在 Apple Silicon macOS 上，安装后端依赖后在项目根目录运行。该命令会下载或复用当前源码固定的公开运行时，校验通过后启动 API。仅启动 API 时无需安装桌面或前端的 npm 依赖。
 
 ```bash
 npm --prefix desktop run dev:backend
