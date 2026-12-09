@@ -272,25 +272,22 @@ def _resolve_export_output_dir(account_dir: Path, output_dir_raw: Any) -> Path:
 
 
 def _resolve_ui_public_dir() -> Optional[Path]:
-    """Best-effort resolve Nuxt generated public directory for exporting UI CSS.
-
-    Priority:
-      1) `WECHAT_TOOL_UI_DIR` env
-      2) repo default `frontend/.output/public`
-    """
+    """Locate export assets in packaged UI, a local build, or the source tree."""
 
     ui_dir_env = os.environ.get("WECHAT_TOOL_UI_DIR", "").strip()
     candidates: list[Path] = []
     if ui_dir_env:
         candidates.append(Path(ui_dir_env))
 
-    # Repo defaults: generated Nuxt output or checked-in desktop UI assets.
     repo_root = Path(__file__).resolve().parents[2]
     candidates.append(repo_root / "frontend" / ".output" / "public")
     candidates.append(repo_root / "desktop" / "resources" / "ui")
+    candidates.append(repo_root / "frontend" / "public")
 
     for p in candidates:
         try:
+            if (p / "wxemoji" / "wechat-emojis.json").is_file():
+                return p
             nuxt_dir = p / "_nuxt"
             if nuxt_dir.is_dir() and any(nuxt_dir.glob("entry.*.css")):
                 return p
@@ -5646,13 +5643,15 @@ def _write_conversation_excel(**kwargs: Any) -> int:
                     content,
                     str(message.get("localId") or ""),
                     str(message.get("serverId") or ""),
+                    str(message.get("quoteTitle") or ""),
+                    str(message.get("quoteContent") or ""),
                 ]
             )
         conversation = payload.get("conversation") if isinstance(payload, dict) else {}
         filters = payload.get("filters") if isinstance(payload, dict) else {}
         workbook = build_xlsx_workbook(
             [
-                ("消息", ["序号", "时间", "发送者", "消息类型", "内容", "本地 ID", "服务 ID"], rows),
+                ("消息", ["序号", "时间", "发送者", "消息类型", "内容", "本地 ID", "服务 ID", "引用发送者", "引用内容"], rows),
                 (
                     "会话信息",
                     ["字段", "值"],
@@ -6939,17 +6938,20 @@ def _write_conversation_html(
                 )
 
                 rt = str(msg.get("renderType") or "text").strip() or "text"
-                create_time_text = str(msg.get("createTimeText") or "").strip()
                 try:
                     ts = int(msg.get("createTime") or 0)
                 except Exception:
                     ts = 0
-                date_attr = ""
-                if ts:
-                    try:
-                        date_attr = datetime.fromtimestamp(int(ts)).strftime("%Y-%m-%d")
-                    except Exception:
-                        date_attr = ""
+                create_time_text = _format_ts(ts)
+                date_attr, _, clock = create_time_text.partition(" ")
+                time_html = ""
+                if clock:
+                    time_html = (
+                        f'<time class="text-[11px] text-gray-500" '
+                        f'datetime="{esc_attr(date_attr + "T" + clock)}">{esc_text(clock)}</time>'
+                    )
+                else:
+                    date_attr = ""
 
                 show_divider = False
                 if ts and ((prev_ts == 0) or (abs(ts - prev_ts) >= 300)):
@@ -6961,7 +6963,7 @@ def _write_conversation_html(
                     tw.set_target(page_fp)
 
                 if show_divider:
-                    divider_text = _format_session_time(ts)
+                    divider_text = _format_session_time(ts, include_seconds=True)
                     if divider_text:
                         tw.write('          <div class="flex justify-center mb-4" data-wce-time-divider="1">\n')
                         tw.write(f'            <div class="px-3 py-1 text-xs text-[#9e9e9e]">{esc_text(divider_text)}</div>\n')
@@ -6975,8 +6977,10 @@ def _write_conversation_html(
                 )
 
                 if rt == "system":
-                    tw.write('            <div class="wce-system flex justify-center">\n')
+                    tw.write('            <div class="wce-system flex flex-col items-center">\n')
                     tw.write(f'              <div class="px-3 py-1 text-xs text-[#9e9e9e]">{esc_text(msg.get("content") or "")}</div>\n')
+                    if time_html:
+                        tw.write(f"              {time_html}\n")
                     tw.write("            </div>\n")
                     tw.write("          </div>\n")
                     _mark_exported()
@@ -7001,13 +7005,6 @@ def _write_conversation_html(
                 tw.write(f'                <div class="wce-msg-content flex flex-col relative group {esc_attr(align_cls)}" style="min-width:0">\n')
                 if conv_is_group and (not is_sent) and display_name:
                     tw.write(f'                  <div class="text-[11px] text-gray-500 mb-1 text-left">{esc_text(display_name)}</div>\n')
-
-                pos_cls = "right-0" if is_sent else "left-0"
-                tw.write(
-                    '                  <div class="absolute -top-6 z-10 rounded bg-black/70 text-white text-[10px] px-2 py-1 opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none whitespace-nowrap '
-                    + pos_cls
-                    + f'">{esc_text(create_time_text)}</div>\n'
-                )
 
                 # Message body
                 bubble_dir_cls = "bg-[#95EC69] text-black bubble-tail-r" if is_sent else "bg-white text-gray-800 bubble-tail-l"
@@ -7465,12 +7462,12 @@ def _write_conversation_html(
                                 tw.write("                        </div>\n")
                             else:
                                 hide_qc = quoted_image and qt and bool(quote_image_url)
-                                tw.write('                        <div class="line-clamp-2 min-w-0 flex-1">\n')
+                                tw.write('                        <div class="min-w-0 flex-1 break-words">\n')
                                 if qt:
                                     tw.write(f'                          <span>{esc_text(qt)}:</span>\n')
                                 if qc and (not hide_qc):
-                                    ml = ' class="ml-1"' if qt else ""
-                                    tw.write(f'                          <span{ml}>{esc_text(qc)}</span>\n')
+                                    quote_cls = "ml-1 whitespace-pre-wrap" if qt else "whitespace-pre-wrap"
+                                    tw.write(f'                          <span class="{quote_cls}">{esc_text(qc)}</span>\n')
                                 tw.write("                        </div>\n")
                             tw.write("                      </div>\n")
                         tw.write("                    </div>\n")
@@ -7632,6 +7629,8 @@ def _write_conversation_html(
                         content = f"[{str(msg.get('type') or 'unknown')}] 消息"
                     tw.write(f'                  <div class="{esc_attr(bubble_unknown_cls + " " + bubble_dir_cls)}">{render_text_with_emojis(content)}</div>\n')
 
+                if time_html:
+                    tw.write(f"                  {time_html}\n")
                 tw.write("                </div>\n")
                 tw.write("              </div>\n")
                 tw.write("            </div>\n")
@@ -7910,6 +7909,12 @@ def _format_message_line_txt(*, msg: dict[str, Any]) -> str:
         title = str(msg.get("title") or "").strip()
         sz = str(msg.get("fileSize") or "").strip()
         extra = f" {title} size={sz}".strip()
+    elif rt == "quote":
+        original = str(msg.get("quoteContent") or "").strip()
+        if original:
+            author = str(msg.get("quoteTitle") or "").strip()
+            original = f"{author}：{original}" if author else original
+            extra = f" [引用 {original}]"
     elif rt == "location":
         title = str(msg.get("locationPoiname") or msg.get("title") or "").strip()
         label = str(msg.get("locationLabel") or "").strip()
