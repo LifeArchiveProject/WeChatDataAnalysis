@@ -151,14 +151,14 @@ def _should_keep_session(username: str, include_official: bool) -> bool:
     return username.endswith(("@chatroom", "@openim")) or username.startswith("wxid_") or ("@" not in username)
 
 
-def _format_session_time(ts: Optional[int]) -> str:
+def _format_session_time(ts: Optional[int], *, include_seconds: bool = False) -> str:
     """智能时间格式化：今天显示时间，昨天显示"昨天 HH:MM"，本周显示"星期X HH:MM"，本年显示"M月D日 HH:MM"，跨年显示"YYYY年M月D日 HH:MM"""
     if not ts:
         return ""
     try:
         dt = datetime.fromtimestamp(int(ts))
         now = datetime.now()
-        time_str = dt.strftime("%H:%M")
+        time_str = dt.strftime("%H:%M:%S" if include_seconds else "%H:%M")
 
         # 计算日期差异（基于日历日期）
         today_start = datetime(now.year, now.month, now.day)
@@ -1636,19 +1636,6 @@ def _parse_app_message(text: str) -> dict[str, Any]:
         refer_svrid = _extract_xml_tag_or_attr(refer_block, "svrid")
         refer_content = _extract_refermsg_content(refer_block)
         refer_type = _extract_xml_tag_or_attr(refer_block, "type")
-
-        rt = (reply_text or "").strip()
-        rc = (refer_content or "").strip()
-        if rt and rc:
-            if rc == rt:
-                refer_content = ""
-            else:
-                lines = [ln.strip() for ln in rc.splitlines()]
-                if lines and lines[0] == rt:
-                    refer_content = "\n".join(rc.splitlines()[1:]).lstrip()
-                elif rc.startswith(rt):
-                    rest = rc[len(rt) :].lstrip()
-                    refer_content = rest
 
         t = str(refer_type or "").strip()
         quote_thumb_url = ""
