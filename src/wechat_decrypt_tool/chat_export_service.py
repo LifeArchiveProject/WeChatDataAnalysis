@@ -272,25 +272,22 @@ def _resolve_export_output_dir(account_dir: Path, output_dir_raw: Any) -> Path:
 
 
 def _resolve_ui_public_dir() -> Optional[Path]:
-    """Best-effort resolve Nuxt generated public directory for exporting UI CSS.
-
-    Priority:
-      1) `WECHAT_TOOL_UI_DIR` env
-      2) repo default `frontend/.output/public`
-    """
+    """Locate export assets in packaged UI, a local build, or the source tree."""
 
     ui_dir_env = os.environ.get("WECHAT_TOOL_UI_DIR", "").strip()
     candidates: list[Path] = []
     if ui_dir_env:
         candidates.append(Path(ui_dir_env))
 
-    # Repo defaults: generated Nuxt output or checked-in desktop UI assets.
     repo_root = Path(__file__).resolve().parents[2]
     candidates.append(repo_root / "frontend" / ".output" / "public")
     candidates.append(repo_root / "desktop" / "resources" / "ui")
+    candidates.append(repo_root / "frontend" / "public")
 
     for p in candidates:
         try:
+            if (p / "wxemoji" / "wechat-emojis.json").is_file():
+                return p
             nuxt_dir = p / "_nuxt"
             if nuxt_dir.is_dir() and any(nuxt_dir.glob("entry.*.css")):
                 return p
