@@ -165,11 +165,15 @@ cd desktop
 npm run dev
 ```
 
-#### 启动后端API服务
+#### 单独启动后端 API 服务
+
+安装后端依赖后，在项目根目录运行。该命令会下载或复用当前源码固定的公开运行时，校验通过后启动 API。仅启动 API 时无需安装桌面或前端的 npm 依赖。
+
 ```bash
-# 在项目根目录
-uv run --no-sync main.py
+npm --prefix desktop run dev:backend
 ```
+
+如果已通过受支持的启动器或 CI 配好原生运行时环境，也可直接执行 `uv run --no-sync main.py`。启动后可在 `/docs` 查看 `GET /api/chat/accounts`、`GET /api/chat/sessions` 和 `GET /api/chat/messages` 的参数。读取已导入的解密库时可指定 `source=decrypted`。
 
 `main.py` 会在任何项目包导入前优先加入当前仓库的 `src`，并在启动日志中打印 `wechat_decrypt_tool` 的代码来源。开发运行时应指向当前仓库的 `src/wechat_decrypt_tool/__init__.py`，而不是 `.venv/Lib/site-packages` 中的旧副本。Windows 中文路径下不要改用 editable 安装；Python 3.11 可能按系统代码页读取 uv 生成的 UTF-8 `.pth`，导致解释器启动失败。
 

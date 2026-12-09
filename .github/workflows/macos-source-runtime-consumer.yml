@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   public-source-consumer:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 30
     steps:
       - name: Clone the exact public WCDA revision without credentials
@@ -152,4 +152,58 @@ jobs:
           assert Path(result["integrityNativePath"]) == Path(
               os.environ["WCE_INTEGRITY_NATIVE_PATH"]
           )
+          PY
+
+      - name: Set up Python for the backend smoke test
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version-file: ${{ runner.temp }}/public-wcda/.python-version
+
+      - name: Start the standalone backend with an empty data directory
+        working-directory: ${{ runner.temp }}/public-wcda
+        shell: bash
+        env:
+          WCE_NATIVE_CORE_SOURCE_CACHE_DIR: ${{ runner.temp }}/source-runtime-cache
+        run: |
+          set -euo pipefail
+          python -m pip install uv
+          uv sync --locked --no-editable --no-dev
+          env -u GH_TOKEN -u GITHUB_TOKEN -u WCE_NATIVE_CORE_SOURCE_DIR \
+            -u WECHAT_TOOL_MACOS_DB_KEY_BUNDLE -u WCE_INTEGRITY_NATIVE_PATH python - <<'PY'
+          import json
+          import os
+          import signal
+          import socket
+          import subprocess
+          import tempfile
+          import time
+          import urllib.error
+          import urllib.request
+
+          with socket.socket() as listener:
+              listener.bind(("127.0.0.1", 0))
+              port = listener.getsockname()[1]
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          with tempfile.TemporaryDirectory() as data_dir:
+              env = dict(os.environ, WECHAT_TOOL_DATA_DIR=data_dir,
+                         WECHAT_TOOL_HOST="127.0.0.1", WECHAT_TOOL_PORT=str(port))
+              backend = subprocess.Popen(["npm", "--prefix", "desktop", "run", "dev:backend"],
+                                         env=env, start_new_session=True)
+              try:
+                  deadline = time.monotonic() + 45
+                  while time.monotonic() < deadline:
+                      if backend.poll() is not None:
+                          raise RuntimeError(f"Backend exited with status {backend.returncode}")
+                      try:
+                          with opener.open(f"http://127.0.0.1:{port}/api/health", timeout=2) as response:
+                              assert json.load(response)["status"] == "healthy"
+                          break
+                      except (urllib.error.URLError, TimeoutError):
+                          time.sleep(0.25)
+                  else:
+                      raise RuntimeError("Standalone backend health check timed out")
+              finally:
+                  if backend.poll() is None:
+                      os.killpg(backend.pid, signal.SIGTERM)
+                      backend.wait(timeout=10)
           PY
