@@ -177,6 +177,23 @@ npm --prefix desktop run dev:backend
 
 `main.py` 会在任何项目包导入前优先加入当前仓库的 `src`，并在启动日志中打印 `wechat_decrypt_tool` 的代码来源。开发运行时应指向当前仓库的 `src/wechat_decrypt_tool/__init__.py`，而不是 `.venv/Lib/site-packages` 中的旧副本。Windows 中文路径下不要改用 editable 安装；Python 3.11 可能按系统代码页读取 uv 生成的 UTF-8 `.pth`，导致解释器启动失败。
 
+##### macOS 自定义沙盒启动排查
+
+如果启动器已显示 `verified-cache`，但 API 还没开始监听就退出，可按报错检查启动时的系统日志和沙盒规则。
+
+- `create client failed: tamper detected (-11)` 有多种可能原因。使用自定义沙盒时，若 Python 进程同时报告 `Failed to talk to trustd`，请检查 `com.apple.trustd.agent` 的查找权限。
+- 若 `wechatdb_broker` 报 `Cannot create device identity: broker unavailable`，请检查 `com.apple.SecurityServer` 的查找权限。
+
+如果你维护的 `sandbox-exec` 配置包含 `(deny mach-lookup)`，且隔离要求允许访问这两个系统服务，可在该规则之后加入以下例外。保留原有文件、进程和外网限制。
+
+```scheme
+(allow mach-lookup
+    (global-name "com.apple.trustd.agent")
+    (global-name "com.apple.SecurityServer"))
+```
+
+在 macOS 27.0.1 arm64 上，使用已缓存的 `macos-source-runtime-41456191363-1` 和空数据目录，以上配置可让 `GET /api/health` 返回 200。其他系统版本或策略可能有不同结果。若仍失败，反馈时请附上运行时版本、脱敏后的相关规则及同一时段的拒绝记录，隐去用户名和本地路径。
+
 #### 启动前端开发服务器
 ```bash
 # 在frontend目录

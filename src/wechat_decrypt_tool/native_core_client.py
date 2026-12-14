@@ -1818,7 +1818,20 @@ class NativeCoreClient:
         )
         handle = ctypes.c_void_p()
         rc = int(self._library.wce_client_create(ctypes.byref(config), ctypes.byref(handle)))
-        self._raise_for_status(rc, "create client")
+        try:
+            self._raise_for_status(rc, "create client")
+        except NativeCorePolicyError as exc:
+            if (
+                exc.status == NativeCoreStatus.TAMPER_DETECTED
+                and build_manifest.platform == "macos"
+                and build_manifest.source_runtime
+            ):
+                exc.add_note(
+                    f"macOS 源码运行时 {build_manifest.build_id}（Python PID {os.getpid()}）。"
+                    "若使用自定义沙盒，请检查系统日志中是否有 trustd 连接失败，"
+                    "并核对 com.apple.trustd.agent 的 mach-lookup 规则。"
+                )
+            raise
         if not handle.value:
             raise NativeCoreProtocolError("wechatdb native client returned an empty handle.")
         self._handle = handle

@@ -80,6 +80,66 @@ def test_broker_startup_timeout_preserves_last_native_error() -> None:
             raise AssertionError("broker startup timeout must fail")
 
 
+_IDENTITY_FAILURE = b"Cannot create device identity: broker unavailable\n"
+
+
+@pytest.mark.parametrize(
+    ("platform", "source", "code", "output", "expect_hint"),
+    [
+        ("macos", True, 4, _IDENTITY_FAILURE, True),
+        ("macos", True, 4, None, True),
+        ("macos", True, 4, b"Different failure\n", False),
+        ("macos", True, 1, b"", False),
+        ("macos", False, 4, _IDENTITY_FAILURE, False),
+        ("windows", True, 4, _IDENTITY_FAILURE, False),
+    ],
+)
+def test_security_server_hint_uses_current_broker_failure(
+    tmp_path, monkeypatch, platform, source, code, output, expect_hint
+) -> None:
+    broker = tmp_path / "wechatdb_broker"
+    broker.touch()
+    (tmp_path / native_core_broker._client_name()).touch()
+    manifest = SimpleNamespace(
+        platform=platform, source_runtime=source, development_build=False, build_id="test"
+    )
+    monkeypatch.setattr(native_core_broker, "_process", None)
+    monkeypatch.setattr(
+        native_core_broker, "_required_native_core_build_manifest", lambda path: manifest
+    )
+    env = {native_core_broker.ENV_NATIVE_CORE_BROKER: str(broker)}
+    if output is not None:
+        env["WECHAT_TOOL_DATA_DIR"] = str(tmp_path)
+        (tmp_path / "logs").mkdir()
+        (tmp_path / "logs/native-core-broker.log").write_bytes(_IDENTITY_FAILURE)
+    process = Mock(pid=1234, returncode=code)
+    process.poll.return_value = code
+
+    def launch(command, *, stdout, **kwargs):
+        if output is not None:
+            stdout.write(output)
+        return process
+
+    monkeypatch.setattr(native_core_broker.subprocess, "Popen", launch)
+    with (
+        patch.dict(os.environ, env, clear=True),
+        pytest.raises(native_core_broker.NativeCoreUnavailableError) as caught,
+    ):
+        native_core_broker.ensure_native_core_broker(export_only=True)
+
+    process.wait.assert_called_once()
+    assert f"exited during startup with code {code}" in str(caught.value)
+    notes = getattr(caught.value, "__notes__", [])
+    if expect_hint:
+        assert len(notes) == 1
+        assert "com.apple.SecurityServer" in notes[0]
+        assert "mach-lookup" in notes[0]
+        assert str(tmp_path) not in notes[0]
+    else:
+        assert not notes
+
+
+@patch.object(native_core_broker.sys, "platform", "win32")
 def test_broker_validates_controlled_distribution_against_client_artifact(
     tmp_path: Path,
 ) -> None:

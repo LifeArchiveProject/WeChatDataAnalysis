@@ -28,6 +28,7 @@ from wechat_decrypt_tool.native_core_lease import ENV_LICENSE_TOKEN, ENV_LICENSE
 
 
 def _manifest(*, development: bool) -> dict[str, object]:
+    # These schema-v2 fixtures describe the Windows runtime on every test host.
     if development:
         return {
             "schemaVersion": 2,
@@ -100,6 +101,7 @@ class TestWCDBRealtimeNativeCoreRequired(unittest.TestCase):
                 with self.assertRaisesRegex(NativeCoreProtocolError, "must be required"):
                     wcdb_realtime._native_core_mode_value()
 
+    @patch.object(native_core_client.sys, "platform", "win32")
     def test_source_entrypoint_locks_exact_dev_runtime_and_handshakes(self) -> None:
         with TemporaryDirectory() as td:
             runtime = Path(td)
@@ -187,6 +189,7 @@ class TestWCDBRealtimeNativeCoreRequired(unittest.TestCase):
             desktop_contract,
         )
 
+    @patch.object(native_core_client.sys, "platform", "win32")
     def test_entrypoint_rejects_legacy_mode_external_overrides_and_missing_triple(self) -> None:
         with patch.dict(os.environ, {ENV_NATIVE_CORE_MODE: "off"}, clear=True):
             with self.assertRaisesRegex(NativeCoreProtocolError, "must be required"):
@@ -232,6 +235,7 @@ class TestWCDBRealtimeNativeCoreRequired(unittest.TestCase):
             ):
                 native_core_client.configure_native_core_entrypoint()
 
+    @patch.object(native_core_client.sys, "platform", "win32")
     def test_source_and_frozen_manifest_profiles_cannot_be_swapped(self) -> None:
         cases = ((True, True, "requires a production"),)
         for frozen, development, error in cases:
@@ -310,6 +314,7 @@ class TestWCDBRealtimeNativeCoreRequired(unittest.TestCase):
                 ensure.assert_not_called()
                 stop.assert_not_called()
 
+    @patch.object(native_core_client.sys, "platform", "win32")
     def test_entrypoint_authorization_policy_fails_before_broker_start(self) -> None:
         cases = ((False, {}, "explicit .*ALLOW_DEVELOPMENT_BUILD=1"),)
         for frozen, environment, error in cases:
@@ -333,6 +338,7 @@ class TestWCDBRealtimeNativeCoreRequired(unittest.TestCase):
                 ensure.assert_not_called()
                 stop.assert_not_called()
 
+    @patch.object(native_core_client.sys, "platform", "win32")
     def test_failed_handshake_is_not_swallowed_and_is_cleaned_up(self) -> None:
         with TemporaryDirectory() as td:
             runtime = Path(td)

@@ -523,16 +523,35 @@ def ensure_native_core_broker(
                 process.wait(timeout=2)
             if sys.platform == "darwin":
                 Path(endpoint).unlink(missing_ok=True)
-            if isinstance(exc, NativeCoreUnavailableError) and log_path is not None:
+            if not isinstance(exc, NativeCoreUnavailableError):
+                raise
+            error = exc
+            tail = ""
+            if log_path is not None:
                 tail = _broker_log_tail(log_path, log_start_offset)
                 detail = f" Broker log: {log_path}."
                 if tail:
                     detail += f" Current broker log tail: {tail}"
                 else:
                     detail += " The current broker run wrote no diagnostic output."
-                raise NativeCoreUnavailableError(
-                    f"{exc}{detail}", status=exc.status
-                ) from exc
+                error = NativeCoreUnavailableError(f"{exc}{detail}", status=exc.status)
+            # Standalone launches without a data directory have no broker log.
+            # Exit 4 was observed on identity failure, but is not conclusive.
+            if (
+                build_manifest.platform == "macos"
+                and build_manifest.source_runtime
+                and (
+                    "Cannot create device identity: broker unavailable" in tail
+                    or (not tail and process.returncode == 4)
+                )
+            ):
+                error.add_note(
+                    f"macOS 源码运行时 {build_manifest.build_id}（wechatdb_broker PID {process.pid}）。"
+                    "若使用自定义沙盒且设备身份初始化失败，请核对 "
+                    "com.apple.SecurityServer 的 mach-lookup 规则。"
+                )
+            if error is not exc:
+                raise error from exc
             raise
 
         close_native_core_client()
