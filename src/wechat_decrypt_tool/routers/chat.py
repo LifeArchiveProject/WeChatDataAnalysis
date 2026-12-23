@@ -6,6 +6,7 @@ import json
 import shutil
 import time
 import threading
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta
 from os import scandir
 from pathlib import Path
@@ -278,22 +279,20 @@ def _ensure_output_name2id_table(conn: sqlite3.Connection) -> bool:
 def _best_effort_upsert_output_name2id_rows(
     conn: sqlite3.Connection,
     *,
-    account_name: str,
+    account_name: Optional[str],
     rows: list[dict[str, Any]],
-) -> bool:
-    if not rows:
-        return _table_exists_case_insensitive(conn, "Name2Id")
-    if not _ensure_output_name2id_table(conn):
-        return False
-    try:
-        conn.execute(
-            "INSERT OR IGNORE INTO Name2Id(user_name, is_session) VALUES (?, ?)",
-            (str(account_name or "").strip(), 1),
-        )
-    except Exception:
-        pass
+) -> None:
+    if account_name is not None:
+        if not _ensure_output_name2id_table(conn):
+            return
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO Name2Id(user_name, is_session) VALUES (?, ?)",
+                (account_name.strip(), 1),
+            )
+        except sqlite3.Error:
+            pass
 
-    wrote = False
     for row in rows:
         try:
             rid = int(row.get("real_sender_id") or 0)
@@ -307,16 +306,9 @@ def _best_effort_upsert_output_name2id_rows(
                 "INSERT OR IGNORE INTO Name2Id(rowid, user_name, is_session) VALUES (?, ?, ?)",
                 (rid, username, 1),
             )
-            wrote = True
-        except Exception:
-            continue
-
-    if wrote:
-        try:
-            conn.commit()
-        except Exception:
-            return False
-    return True
+        except (sqlite3.Error, OverflowError):
+            if not conn.in_transaction:
+                raise
 
 
 def _sync_output_name2id_from_live(
@@ -1657,7 +1649,7 @@ def _normalize_realtime_message_item(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _collect_realtime_rows_for_session(
+def _iter_realtime_rows_for_session(
     *,
     trace_id: Optional[str],
     account_name: str,
@@ -1668,7 +1660,7 @@ def _collect_realtime_rows_for_session(
     max_local_id: int,
     max_scan: int,
     backfill_limit: int,
-) -> dict[str, Any]:
+) -> Iterator[dict[str, Any]]:
     label = f"[{trace_id}]" if trace_id else "[realtime]"
     log_fn = logger.info if trace_id else logger.debug
     uname = str(username or "").strip()
@@ -1791,12 +1783,13 @@ def _collect_realtime_rows_for_session(
                         continue
                     backfill_rows.append(norm)
 
-            return {
+            yield {
                 "fetchMode": "biz_exec_query",
                 "scanned": int(scanned),
                 "new_rows": new_rows,
                 "backfill_rows": backfill_rows,
             }
+            return
         except Exception as e:
             logger.warning(
                 "%s wcdb_exec_query biz failed account=%s username=%s err=%s fallback=wcdb_get_messages",
@@ -1806,16 +1799,7 @@ def _collect_realtime_rows_for_session(
                 str(e),
             )
 
-    batch_size = 200
-    scanned = 0
-    offset = 0
-    new_rows: list[dict[str, Any]] = []
-    backfill_rows: list[dict[str, Any]] = []
-    reached_existing = False
-    stop = False
-
-    while scanned < int(max_scan):
-        take = min(batch_size, int(max_scan) - scanned)
+    def read_page(take: int, offset: int) -> list[dict[str, Any]]:
         log_fn(
             "%s wcdb_get_messages account=%s username=%s take=%s offset=%s",
             label,
@@ -1844,41 +1828,135 @@ def _collect_realtime_rows_for_session(
                 uname,
                 wcdb_ms,
             )
-        if not raw_rows:
-            break
+        return raw_rows
 
-        scanned += len(raw_rows)
-        offset += len(raw_rows)
+    yield from _iter_realtime_message_pages(
+        read_page, max_local_id=max_local_id, max_scan=max_scan, backfill_limit=backfill_limit
+    )
 
+
+def _iter_realtime_message_pages(
+    read_page: Callable[[int, int], list[dict[str, Any]]],
+    *,
+    max_local_id: int,
+    max_scan: int,
+    backfill_limit: int,
+) -> Iterator[dict[str, Any]]:
+    offset = 0
+    previous_ids: set[int] = set()
+    reached_existing = False
+    # Only new messages can extend the scan past the original backfill budget.
+    while not reached_existing or offset < max_scan:
+        take = min(200, max_scan - offset if offset < max_scan else max_scan)
+        raw_rows = read_page(take, offset)
+        if len(raw_rows) == 0:
+            return
+
+        page_ids: set[int] = set()
+        new_rows = []
+        backfill_rows = []
         for item in raw_rows:
-            if not isinstance(item, dict):
-                continue
             norm = _normalize_realtime_message_item(item)
-            lid = int(norm.get("local_id") or 0)
+            lid = norm["local_id"]
             if lid <= 0:
+                raise ValueError("Invalid local_id in message page.")
+            # New arrivals can shift rows from the previous page into this one.
+            if lid in page_ids or lid in previous_ids:
                 continue
-            if (not reached_existing) and lid > int(max_local_id):
+            page_ids.add(lid)
+            if lid > max_local_id:
                 new_rows.append(norm)
                 continue
 
             reached_existing = True
-            if int(backfill_limit) <= 0:
-                stop = True
+            if not backfill_limit or offset >= max_scan:
                 break
             backfill_rows.append(norm)
-            if len(backfill_rows) >= int(backfill_limit):
-                stop = True
+            backfill_limit -= 1
+            if not backfill_limit:
                 break
 
-        if stop or len(raw_rows) < take:
-            break
+        if not page_ids or (previous_ids and min(page_ids) >= min(previous_ids)):
+            raise ValueError("Message pagination did not advance.")
+        previous_ids = page_ids
+        yield {
+            "fetchMode": "wcdb_get_messages",
+            "scanned": len(raw_rows),
+            "new_rows": new_rows,
+            "backfill_rows": backfill_rows,
+        }
+        offset += len(raw_rows)
+        if len(raw_rows) < take or (reached_existing and not backfill_limit):
+            return
 
-    return {
-        "fetchMode": "wcdb_get_messages",
-        "scanned": int(scanned),
-        "new_rows": new_rows,
-        "backfill_rows": backfill_rows,
-    }
+
+def _write_realtime_message_pages(
+    msg_conn: sqlite3.Connection,
+    pages: Iterator[dict[str, Any]],
+    *,
+    table_name: str,
+    account_name: str,
+    name2id_synced: bool,
+) -> tuple[int, int, int, Optional[dict[str, Any]]]:
+    quoted_table = _quote_ident(table_name)
+    # Build a minimal insert statement based on existing columns (different WeChat versions vary).
+    cols = msg_conn.execute(f"PRAGMA table_info({quoted_table})").fetchall()
+    available_cols = {str(c[1] or "") for c in cols}
+    base_cols = [
+        "local_id",
+        "server_id",
+        "local_type",
+        "sort_seq",
+        "real_sender_id",
+        "create_time",
+        "message_content",
+        "compress_content",
+        "packed_info_data",
+    ]
+    insert_cols = [c for c in base_cols if c in available_cols]
+    if "local_id" not in insert_cols:
+        raise HTTPException(status_code=500, detail="Invalid message table schema (missing local_id).")
+
+    placeholders = ",".join(["?"] * len(insert_cols))
+    insert_sql = f"INSERT OR IGNORE INTO {quoted_table} ({','.join(insert_cols)}) VALUES ({placeholders})"
+
+    scanned = inserted = backfilled = 0
+    newest = None
+    # A newest-first scan must keep the first page uncommitted until the last page succeeds.
+    with msg_conn:
+        for page in pages:
+            scanned += page["scanned"]
+            new_rows = page["new_rows"]
+            if new_rows:
+                if not name2id_synced:
+                    _best_effort_upsert_output_name2id_rows(
+                        msg_conn, account_name=account_name if newest is None else None, rows=new_rows
+                    )
+                values = (tuple(r.get(c) for c in insert_cols) for r in reversed(new_rows))
+                cursor = msg_conn.executemany(insert_sql, values)
+                if page["fetchMode"] == "biz_exec_query":
+                    # This single query commits independently of the optional backfill.
+                    msg_conn.commit()
+                elif cursor.rowcount != len(new_rows):
+                    raise sqlite3.IntegrityError("SQLite skipped a new message during sync.")
+                inserted += len(new_rows)
+                if newest is None:
+                    newest = new_rows[0]
+
+            if "packed_info_data" in insert_cols and page["backfill_rows"]:
+                updates = [
+                    (r["packed_info_data"], r["local_id"])
+                    for r in page["backfill_rows"]
+                    if r.get("packed_info_data")
+                ]
+                if updates:
+                    cursor = msg_conn.executemany(
+                        f"UPDATE {quoted_table} SET packed_info_data = ? WHERE local_id = ? "
+                        "AND (packed_info_data IS NULL OR length(packed_info_data) = 0)",
+                        updates,
+                    )
+                    backfilled += cursor.rowcount
+    return scanned, inserted, backfilled, newest
 
 
 @router.post("/api/chat/realtime/sync", summary="实时消息同步到解密库（按会话增量）")
@@ -1981,27 +2059,7 @@ def sync_chat_realtime_messages(
             except Exception:
                 max_local_id = 0
 
-            # Build a minimal insert statement based on existing columns (different WeChat versions vary).
-            cols = msg_conn.execute(f"PRAGMA table_info({quoted_table})").fetchall()
-            available_cols = {str(c[1] or "") for c in cols}
-            base_cols = [
-                "local_id",
-                "server_id",
-                "local_type",
-                "sort_seq",
-                "real_sender_id",
-                "create_time",
-                "message_content",
-                "compress_content",
-                "packed_info_data",
-            ]
-            insert_cols = [c for c in base_cols if c in available_cols]
-            if "local_id" not in insert_cols:
-                raise HTTPException(status_code=500, detail="Invalid message table schema (missing local_id).")
-
-            placeholders = ",".join(["?"] * len(insert_cols))
-            insert_sql = f"INSERT OR IGNORE INTO {quoted_table} ({','.join(insert_cols)}) VALUES ({placeholders})"
-            fetch_result = _collect_realtime_rows_for_session(
+            pages = _iter_realtime_rows_for_session(
                 trace_id=trace_id,
                 account_name=account_dir.name,
                 rt_conn=rt_conn,
@@ -2012,80 +2070,9 @@ def sync_chat_realtime_messages(
                 max_scan=int(max_scan),
                 backfill_limit=int(backfill_limit),
             )
-            scanned = int(fetch_result.get("scanned") or 0)
-            new_rows = list(fetch_result.get("new_rows") or [])
-            backfill_rows = list(fetch_result.get("backfill_rows") or [])
-
-            inserted = 0
-            backfilled = 0
-            if new_rows:
-                if not name2id_synced:
-                    _best_effort_upsert_output_name2id_rows(
-                        msg_conn,
-                        account_name=account_dir.name,
-                        rows=new_rows,
-                    )
-
-                # Insert older -> newer to keep sqlite btree locality similar to existing data.
-                values = [tuple(r.get(c) for c in insert_cols) for r in reversed(new_rows)]
-                insert_t0 = time.perf_counter()
-                msg_conn.executemany(insert_sql, values)
-                msg_conn.commit()
-                insert_ms = (time.perf_counter() - insert_t0) * 1000.0
-                inserted = len(new_rows)
-                logger.info(
-                    "[%s] sqlite insert done account=%s username=%s inserted=%s ms=%.1f",
-                    trace_id,
-                    account_dir.name,
-                    username,
-                    int(inserted),
-                    insert_ms,
-                )
-                if insert_ms > 1000:
-                    logger.warning(
-                        "[%s] sqlite insert slow account=%s username=%s ms=%.1f",
-                        trace_id,
-                        account_dir.name,
-                        username,
-                        insert_ms,
-                    )
-
-            if ("packed_info_data" in insert_cols) and backfill_rows:
-                update_values = []
-                for r in backfill_rows:
-                    pdata = r.get("packed_info_data")
-                    if not pdata:
-                        continue
-                    update_values.append((pdata, int(r.get("local_id") or 0)))
-                if update_values:
-                    before_changes = msg_conn.total_changes
-                    update_t0 = time.perf_counter()
-                    msg_conn.executemany(
-                        f"UPDATE {quoted_table} SET packed_info_data = ? WHERE local_id = ? AND (packed_info_data IS NULL OR length(packed_info_data) = 0)",
-                        update_values,
-                    )
-                    msg_conn.commit()
-                    update_ms = (time.perf_counter() - update_t0) * 1000.0
-                    backfilled = int(msg_conn.total_changes - before_changes)
-                    logger.info(
-                        "[%s] sqlite backfill done account=%s username=%s rows=%s ms=%.1f",
-                        trace_id,
-                        account_dir.name,
-                        username,
-                        int(backfilled),
-                        update_ms,
-                    )
-                    if update_ms > 1000:
-                        logger.warning(
-                            "[%s] sqlite backfill slow account=%s username=%s ms=%.1f",
-                            trace_id,
-                            account_dir.name,
-                            username,
-                            update_ms,
-                        )
-
-            # Update session.db so left sidebar ordering/time can follow new messages.
-            newest = new_rows[0] if new_rows else None
+            scanned, inserted, backfilled, newest = _write_realtime_message_pages(
+                msg_conn, pages, table_name=table_name, account_name=account_dir.name, name2id_synced=name2id_synced
+            )
             preview = ""
             newest_ts = 0
             newest_local_id = 0
@@ -2260,28 +2247,8 @@ def _sync_chat_realtime_messages_for_table(
         except Exception:
             max_local_id = 0
 
-        stage = "pragma_table_info"
-        cols = msg_conn.execute(f"PRAGMA table_info({quoted_table})").fetchall()
-        available_cols = {str(c[1] or "") for c in cols}
-        base_cols = [
-            "local_id",
-            "server_id",
-            "local_type",
-            "sort_seq",
-            "real_sender_id",
-            "create_time",
-            "message_content",
-            "compress_content",
-            "packed_info_data",
-        ]
-        insert_cols = [c for c in base_cols if c in available_cols]
-        if "local_id" not in insert_cols:
-            raise HTTPException(status_code=500, detail="Invalid message table schema (missing local_id).")
-
-        placeholders = ",".join(["?"] * len(insert_cols))
-        insert_sql = f"INSERT OR IGNORE INTO {quoted_table} ({','.join(insert_cols)}) VALUES ({placeholders})"
-        stage = "collect_realtime_rows"
-        fetch_result = _collect_realtime_rows_for_session(
+        stage = "sync_message_rows"
+        pages = _iter_realtime_rows_for_session(
             trace_id=None,
             account_name=account_dir.name,
             rt_conn=rt_conn,
@@ -2292,77 +2259,9 @@ def _sync_chat_realtime_messages_for_table(
             max_scan=int(max_scan),
             backfill_limit=int(backfill_limit),
         )
-        scanned = int(fetch_result.get("scanned") or 0)
-        new_rows = list(fetch_result.get("new_rows") or [])
-        backfill_rows = list(fetch_result.get("backfill_rows") or [])
-
-        inserted = 0
-        backfilled = 0
-        if new_rows:
-            if not name2id_synced:
-                stage = "upsert_name2id_fallback"
-                _best_effort_upsert_output_name2id_rows(
-                    msg_conn,
-                    account_name=account_dir.name,
-                    rows=new_rows,
-                )
-
-            values = [tuple(r.get(c) for c in insert_cols) for r in reversed(new_rows)]
-            insert_t0 = time.perf_counter()
-            stage = "insert_new_rows"
-            msg_conn.executemany(insert_sql, values)
-            msg_conn.commit()
-            insert_ms = (time.perf_counter() - insert_t0) * 1000.0
-            inserted = len(new_rows)
-            logger.info(
-                "[realtime] sqlite insert done account=%s username=%s inserted=%s ms=%.1f",
-                account_dir.name,
-                username,
-                int(inserted),
-                insert_ms,
-            )
-            if insert_ms > 1000:
-                logger.warning(
-                    "[realtime] sqlite insert slow account=%s username=%s ms=%.1f",
-                    account_dir.name,
-                    username,
-                    insert_ms,
-                )
-
-        if ("packed_info_data" in insert_cols) and backfill_rows:
-            update_values = []
-            for r in backfill_rows:
-                pdata = r.get("packed_info_data")
-                if not pdata:
-                    continue
-                update_values.append((pdata, int(r.get("local_id") or 0)))
-            if update_values:
-                before_changes = msg_conn.total_changes
-                update_t0 = time.perf_counter()
-                stage = "backfill_packed_info"
-                msg_conn.executemany(
-                    f"UPDATE {quoted_table} SET packed_info_data = ? WHERE local_id = ? AND (packed_info_data IS NULL OR length(packed_info_data) = 0)",
-                    update_values,
-                )
-                msg_conn.commit()
-                update_ms = (time.perf_counter() - update_t0) * 1000.0
-                backfilled = int(msg_conn.total_changes - before_changes)
-                logger.info(
-                    "[realtime] sqlite backfill done account=%s username=%s rows=%s ms=%.1f",
-                    account_dir.name,
-                    username,
-                    int(backfilled),
-                    update_ms,
-                )
-                if update_ms > 1000:
-                    logger.warning(
-                        "[realtime] sqlite backfill slow account=%s username=%s ms=%.1f",
-                        account_dir.name,
-                        username,
-                        update_ms,
-                    )
-
-        newest = new_rows[0] if new_rows else None
+        scanned, inserted, backfilled, newest = _write_realtime_message_pages(
+            msg_conn, pages, table_name=table_name, account_name=account_dir.name, name2id_synced=name2id_synced
+        )
         preview = ""
         newest_ts = 0
         newest_local_id = 0
