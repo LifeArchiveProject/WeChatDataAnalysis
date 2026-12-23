@@ -8,6 +8,7 @@ import time
 import threading
 from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta
+from operator import itemgetter
 from os import scandir
 from pathlib import Path
 from typing import Any, Optional
@@ -1792,37 +1793,29 @@ def _iter_realtime_rows_for_session(
             return
         except Exception as e:
             logger.warning(
-                "%s wcdb_exec_query biz failed account=%s username=%s err=%s fallback=wcdb_get_messages",
+                "%s wcdb_exec_query biz failed account=%s username=%s err=%s fallback=table_pagination",
                 label,
                 account_name,
                 uname,
                 str(e),
             )
 
-    def read_page(take: int, offset: int) -> list[dict[str, Any]]:
-        log_fn(
-            "%s wcdb_get_messages account=%s username=%s take=%s offset=%s",
-            label,
-            account_name,
-            uname,
-            int(take),
-            int(offset),
-        )
+    def query(sql: str) -> list[dict[str, Any]]:
         wcdb_t0 = time.perf_counter()
         with rt_conn.lock:
-            raw_rows = _wcdb_get_messages(rt_conn.handle, uname, limit=take, offset=offset)
+            raw_rows = _wcdb_exec_query(rt_conn.handle, kind="message", path=str(msg_db_path_real), sql=sql)
         wcdb_ms = (time.perf_counter() - wcdb_t0) * 1000.0
         log_fn(
-            "%s wcdb_get_messages done account=%s username=%s rows=%s ms=%.1f",
+            "%s wcdb_exec_query page account=%s username=%s rows=%s ms=%.1f",
             label,
             account_name,
             uname,
-            len(raw_rows or []),
+            len(raw_rows),
             wcdb_ms,
         )
         if wcdb_ms > 2000:
             logger.warning(
-                "%s wcdb_get_messages slow account=%s username=%s ms=%.1f",
+                "%s wcdb_exec_query page slow account=%s username=%s ms=%.1f",
                 label,
                 account_name,
                 uname,
@@ -1831,26 +1824,77 @@ def _iter_realtime_rows_for_session(
         return raw_rows
 
     yield from _iter_realtime_message_pages(
-        read_page, max_local_id=max_local_id, max_scan=max_scan, backfill_limit=backfill_limit
+        _realtime_message_page_reader(table_name, query),
+        max_local_id=max_local_id,
+        max_scan=max_scan,
+        backfill_limit=backfill_limit,
     )
 
 
+_REALTIME_MESSAGE_COLUMNS = (
+    "local_id", "server_id", "local_type", "sort_seq", "real_sender_id", "create_time",
+    "message_content", "compress_content", "packed_info_data",
+)
+
+
+def _realtime_message_page_reader(
+    table_name: str, query: Callable[[str], list[dict[str, Any]]],
+) -> Callable[[int, Optional[int]], list[dict[str, Any]]]:
+    table = _quote_ident(table_name)
+    columns = list(_REALTIME_MESSAGE_COLUMNS)
+    join_sender = True
+
+    def read_page(take: int, before: Optional[int]) -> list[dict[str, Any]]:
+        nonlocal join_sender
+        where = "" if before is None else f"WHERE m.local_id < {int(before)} "
+        while True:
+            fields = ", ".join(f"m.{col}" for col in columns)
+            join = ""
+            if join_sender and "real_sender_id" in columns:
+                fields += ", n.user_name AS sender_username"
+                join = "LEFT JOIN Name2Id n ON m.real_sender_id = n.rowid "
+            # Surface invalid NULL IDs before the exclusive upper bound would hide them.
+            sql = (
+                f"SELECT {fields} FROM {table} m {join}{where}"
+                f"ORDER BY m.local_id DESC NULLS FIRST LIMIT {int(take)}"
+            )
+            try:
+                return query(sql)
+            except (sqlite3.OperationalError, WCDBRealtimeError) as exc:
+                # Resolve optional fields once. A failure mid-scan must roll back the whole batch.
+                if before is not None:
+                    raise
+                error = str(exc).lower()
+                if join and re.search(r"no such (?:table: name2id|column: n\.(?:user_name|rowid))\b", error):
+                    join_sender = False
+                    continue
+                missing = re.search(r"no such column: m\.(\w+)", error)
+                if not missing or missing[1] == "local_id" or missing[1] not in columns:
+                    raise
+                columns.remove(missing[1])
+
+    return read_page
+
+
 def _iter_realtime_message_pages(
-    read_page: Callable[[int, int], list[dict[str, Any]]],
+    read_page: Callable[[int, Optional[int]], list[dict[str, Any]]],
     *,
     max_local_id: int,
     max_scan: int,
     backfill_limit: int,
 ) -> Iterator[dict[str, Any]]:
-    offset = 0
+    before = None
+    scanned = 0
     previous_ids: set[int] = set()
     reached_existing = False
     # Only new messages can extend the scan past the original backfill budget.
-    while not reached_existing or offset < max_scan:
-        take = min(200, max_scan - offset if offset < max_scan else max_scan)
-        raw_rows = read_page(take, offset)
+    while not reached_existing or scanned < max_scan:
+        take = min(200, max_scan - scanned if scanned < max_scan else max_scan)
+        raw_rows = read_page(take, before)
         if len(raw_rows) == 0:
             return
+        if len(raw_rows) > take:
+            raise ValueError("Message page exceeded the requested limit.")
 
         page_ids: set[int] = set()
         new_rows = []
@@ -1860,33 +1904,31 @@ def _iter_realtime_message_pages(
             lid = norm["local_id"]
             if lid <= 0:
                 raise ValueError("Invalid local_id in message page.")
-            # New arrivals can shift rows from the previous page into this one.
             if lid in page_ids or lid in previous_ids:
                 continue
+            if before is not None and lid >= before:
+                raise ValueError("Message pagination did not advance.")
             page_ids.add(lid)
             if lid > max_local_id:
                 new_rows.append(norm)
-                continue
+            else:
+                reached_existing = True
+                if backfill_limit and scanned < max_scan:
+                    backfill_rows.append(norm)
+                    backfill_limit -= 1
 
-            reached_existing = True
-            if not backfill_limit or offset >= max_scan:
-                break
-            backfill_rows.append(norm)
-            backfill_limit -= 1
-            if not backfill_limit:
-                break
-
-        if not page_ids or (previous_ids and min(page_ids) >= min(previous_ids)):
+        if not page_ids:
             raise ValueError("Message pagination did not advance.")
+        before = min(page_ids)
         previous_ids = page_ids
+        scanned += len(raw_rows)
         yield {
-            "fetchMode": "wcdb_get_messages",
+            "fetchMode": "table_pagination",
             "scanned": len(raw_rows),
             "new_rows": new_rows,
             "backfill_rows": backfill_rows,
         }
-        offset += len(raw_rows)
-        if len(raw_rows) < take or (reached_existing and not backfill_limit):
+        if reached_existing and (not backfill_limit or len(raw_rows) < take):
             return
 
 
@@ -1902,18 +1944,7 @@ def _write_realtime_message_pages(
     # Build a minimal insert statement based on existing columns (different WeChat versions vary).
     cols = msg_conn.execute(f"PRAGMA table_info({quoted_table})").fetchall()
     available_cols = {str(c[1] or "") for c in cols}
-    base_cols = [
-        "local_id",
-        "server_id",
-        "local_type",
-        "sort_seq",
-        "real_sender_id",
-        "create_time",
-        "message_content",
-        "compress_content",
-        "packed_info_data",
-    ]
-    insert_cols = [c for c in base_cols if c in available_cols]
+    insert_cols = [c for c in _REALTIME_MESSAGE_COLUMNS if c in available_cols]
     if "local_id" not in insert_cols:
         raise HTTPException(status_code=500, detail="Invalid message table schema (missing local_id).")
 
@@ -1922,7 +1953,8 @@ def _write_realtime_message_pages(
 
     scanned = inserted = backfilled = 0
     newest = None
-    # A newest-first scan must keep the first page uncommitted until the last page succeeds.
+    preview_order = itemgetter("create_time", "sort_seq", "local_id")
+    # Commit the highest ID only after every lower page has succeeded.
     with msg_conn:
         for page in pages:
             scanned += page["scanned"]
@@ -1937,11 +1969,14 @@ def _write_realtime_message_pages(
                 if page["fetchMode"] == "biz_exec_query":
                     # This single query commits independently of the optional backfill.
                     msg_conn.commit()
+                    newest = new_rows[0]
                 elif cursor.rowcount != len(new_rows):
                     raise sqlite3.IntegrityError("SQLite skipped a new message during sync.")
+                else:
+                    candidate = max(new_rows, key=preview_order)
+                    if newest is None or preview_order(candidate) > preview_order(newest):
+                        newest = candidate
                 inserted += len(new_rows)
-                if newest is None:
-                    newest = new_rows[0]
 
             if "packed_info_data" in insert_cols and page["backfill_rows"]:
                 updates = [
@@ -1957,6 +1992,59 @@ def _write_realtime_message_pages(
                     )
                     backfilled += cursor.rowcount
     return scanned, inserted, backfilled, newest
+
+
+def _save_realtime_preview(
+    conn: sqlite3.Connection,
+    *,
+    username: str,
+    newest: dict[str, Any],
+    preview: str,
+    sub_type: int,
+    db_stem: str,
+    table_name: str,
+) -> str:
+    timestamp, sequence, local_id = newest["create_time"], newest["sort_seq"], newest["local_id"]
+    sender = newest["sender_username"]
+    with conn:
+        # Start the write transaction before comparing the two stored previews.
+        conn.execute("INSERT OR IGNORE INTO SessionTable(username) VALUES (?)", (username,))
+        _ensure_session_last_message_table(conn)
+        last_time, summary = conn.execute(
+            "SELECT COALESCE(last_timestamp, 0), summary FROM SessionTable WHERE username = ?", (username,)
+        ).fetchone()
+        cached = conn.execute(
+            "SELECT create_time, sort_seq, local_id, preview FROM session_last_message WHERE username = ?",
+            (username,),
+        ).fetchone()
+        if cached and cached[0] >= last_time and cached[:3] > (timestamp, sequence, local_id):
+            return cached[3]
+        if last_time > timestamp:
+            return summary or ""
+
+        conn.execute(
+            """
+            UPDATE SessionTable SET
+                last_timestamp = ?,
+                sort_timestamp = CASE WHEN COALESCE(sort_timestamp, 0) < ? THEN ? ELSE sort_timestamp END,
+                last_msg_locald_id = ?, last_msg_type = ?, last_msg_sub_type = ?, last_msg_sender = ?, summary = ?
+            WHERE username = ?
+            """,
+            (timestamp, timestamp, timestamp, local_id, newest["local_type"], sub_type, sender, preview, username),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO session_last_message (
+                username, sort_seq, local_id, create_time, local_type, sender_username,
+                preview, db_stem, table_name, built_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                username, sequence, local_id, timestamp, newest["local_type"], sender,
+                preview, db_stem, table_name, int(time.time()),
+            ),
+        )
+    return preview
 
 
 @router.post("/api/chat/realtime/sync", summary="实时消息同步到解密库（按会话增量）")
@@ -2075,17 +2163,13 @@ def sync_chat_realtime_messages(
             )
             preview = ""
             newest_ts = 0
-            newest_local_id = 0
             newest_type = 0
-            newest_sort_seq = 0
             newest_sender = ""
             newest_sub_type = 0
 
             if newest:
                 newest_ts = int(newest.get("create_time") or 0)
-                newest_local_id = int(newest.get("local_id") or 0)
                 newest_type = int(newest.get("local_type") or 0)
-                newest_sort_seq = int(newest.get("sort_seq") or 0)
                 newest_sender = str(newest.get("sender_username") or "").strip()
 
                 raw_text = _decode_message_content(newest.get("compress_content"), newest.get("message_content")).strip()
@@ -2104,60 +2188,19 @@ def sync_chat_realtime_messages(
                     except Exception:
                         newest_sub_type = 0
 
-            if inserted and newest_ts:
+            if newest and newest_ts:
                 session_db_path = account_dir / "session.db"
                 sconn = sqlite3.connect(str(session_db_path))
                 try:
-                    sconn.execute("INSERT OR IGNORE INTO SessionTable(username) VALUES (?)", (username,))
-                    sconn.execute(
-                        """
-                        UPDATE SessionTable
-                        SET
-                            last_timestamp = CASE WHEN COALESCE(last_timestamp, 0) < ? THEN ? ELSE last_timestamp END,
-                            sort_timestamp = CASE WHEN COALESCE(sort_timestamp, 0) < ? THEN ? ELSE sort_timestamp END,
-                            last_msg_locald_id = ?,
-                            last_msg_type = ?,
-                            last_msg_sub_type = ?,
-                            last_msg_sender = ?,
-                            summary = ?
-                        WHERE username = ?
-                        """,
-                        (
-                            newest_ts,
-                            newest_ts,
-                            newest_ts,
-                            newest_ts,
-                            newest_local_id,
-                            newest_type,
-                            newest_sub_type,
-                            newest_sender,
-                            preview or "",
-                            username,
-                        ),
+                    preview = _save_realtime_preview(
+                        sconn,
+                        username=username,
+                        newest=newest,
+                        preview=preview or "",
+                        sub_type=newest_sub_type,
+                        db_stem=msg_db_path.stem,
+                        table_name=table_name,
                     )
-
-                    _ensure_session_last_message_table(sconn)
-                    sconn.execute(
-                        """
-                        INSERT OR REPLACE INTO session_last_message (
-                            username, sort_seq, local_id, create_time, local_type, sender_username,
-                            preview, db_stem, table_name, built_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            username,
-                            newest_sort_seq,
-                            newest_local_id,
-                            newest_ts,
-                            newest_type,
-                            newest_sender,
-                            preview or "",
-                            str(msg_db_path.stem),
-                            str(table_name),
-                            int(time.time()),
-                        ),
-                    )
-                    sconn.commit()
                 finally:
                     sconn.close()
 
@@ -2264,17 +2307,13 @@ def _sync_chat_realtime_messages_for_table(
         )
         preview = ""
         newest_ts = 0
-        newest_local_id = 0
         newest_type = 0
-        newest_sort_seq = 0
         newest_sender = ""
         newest_sub_type = 0
 
         if newest:
             newest_ts = int(newest.get("create_time") or 0)
-            newest_local_id = int(newest.get("local_id") or 0)
             newest_type = int(newest.get("local_type") or 0)
-            newest_sort_seq = int(newest.get("sort_seq") or 0)
             newest_sender = str(newest.get("sender_username") or "").strip()
 
             raw_text = _decode_message_content(newest.get("compress_content"), newest.get("message_content")).strip()
@@ -2293,64 +2332,22 @@ def _sync_chat_realtime_messages_for_table(
                 except Exception:
                     newest_sub_type = 0
 
-        if inserted and newest_ts:
+        if newest and newest_ts:
             session_db_path = account_dir / "session.db"
             sconn: Optional[sqlite3.Connection] = None
             try:
                 stage = "open_session_db"
                 sconn = sqlite3.connect(str(session_db_path))
                 stage = "update_session_table"
-                sconn.execute("INSERT OR IGNORE INTO SessionTable(username) VALUES (?)", (username,))
-                sconn.execute(
-                    """
-                    UPDATE SessionTable
-                    SET
-                        last_timestamp = CASE WHEN COALESCE(last_timestamp, 0) < ? THEN ? ELSE last_timestamp END,
-                        sort_timestamp = CASE WHEN COALESCE(sort_timestamp, 0) < ? THEN ? ELSE sort_timestamp END,
-                        last_msg_locald_id = ?,
-                        last_msg_type = ?,
-                        last_msg_sub_type = ?,
-                        last_msg_sender = ?,
-                        summary = ?
-                    WHERE username = ?
-                    """,
-                    (
-                        newest_ts,
-                        newest_ts,
-                        newest_ts,
-                        newest_ts,
-                        newest_local_id,
-                        newest_type,
-                        newest_sub_type,
-                        newest_sender,
-                        preview or "",
-                        username,
-                    ),
+                preview = _save_realtime_preview(
+                    sconn,
+                    username=username,
+                    newest=newest,
+                    preview=preview or "",
+                    sub_type=newest_sub_type,
+                    db_stem=msg_db_path.stem,
+                    table_name=table_name,
                 )
-
-                stage = "update_session_last_message"
-                _ensure_session_last_message_table(sconn)
-                sconn.execute(
-                    """
-                    INSERT OR REPLACE INTO session_last_message (
-                        username, sort_seq, local_id, create_time, local_type, sender_username,
-                        preview, db_stem, table_name, built_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        username,
-                        newest_sort_seq,
-                        newest_local_id,
-                        newest_ts,
-                        newest_type,
-                        newest_sender,
-                        preview or "",
-                        str(msg_db_path.stem),
-                        str(table_name),
-                        int(time.time()),
-                    ),
-                )
-                sconn.commit()
             except sqlite3.DatabaseError as e:
                 logger.warning(
                     "[realtime] malformed session db during sync account=%s username=%s session_db=%s stage=%s error=%s diag=%s",

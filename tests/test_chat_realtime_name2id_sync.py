@@ -3,6 +3,7 @@ import sqlite3
 import sys
 import threading
 import unittest
+from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -58,6 +59,11 @@ class TestChatRealtimeName2IdSync(unittest.TestCase):
                     (10, 10010, 1, 10, 3, 1710000010, "hello", None, None),
                 )
                 conn.commit()
+                source = sqlite3.connect(":memory:")
+                self.addCleanup(source.close)
+                source.row_factory = sqlite3.Row
+                conn.backup(source)
+                source.execute(f'DELETE FROM "{table_name}"')
             finally:
                 conn.close()
 
@@ -69,19 +75,21 @@ class TestChatRealtimeName2IdSync(unittest.TestCase):
                 {"rowid": 5, "user_name": "wxid_gap_tail", "is_session": 1},
             ]
 
-            def _fake_exec_query(_handle, *, kind, path, sql):
+            source.execute("DELETE FROM Name2Id")
+            source.executemany(
+                "INSERT INTO Name2Id(rowid, user_name, is_session) VALUES (:rowid, :user_name, :is_session)", live_rows
+            )
+            source.execute("PRAGMA query_only = ON")
+
+            def _exec_query(_handle, *, kind, path, sql):
                 self.assertEqual(kind, "message")
-                self.assertTrue(str(path).endswith("message_0.db"))
-                if "COUNT(1)" in sql:
-                    return [{"c": len(live_rows), "mx": 5}]
-                if "ORDER BY rowid ASC" in sql:
-                    return list(live_rows)
-                raise AssertionError(f"Unexpected SQL: {sql}")
+                self.assertEqual(path, str(Path(td) / "live_message_0.db"))
+                return [dict(row) for row in source.execute(sql)]
 
             with (
                 patch.object(chat_router, "_resolve_db_storage_message_paths", return_value=(Path(td) / "live_message_0.db", Path(td) / "message_resource.db")),
-                patch.object(chat_router, "_wcdb_exec_query", side_effect=_fake_exec_query),
-                patch.object(chat_router, "_wcdb_get_messages", return_value=[]),
+                patch.object(chat_router, "_wcdb_exec_query", side_effect=_exec_query),
+                patch.object(chat_router, "_wcdb_get_messages", side_effect=AssertionError("unexpected offset scan")),
             ):
                 result = chat_router._sync_chat_realtime_messages_for_table(
                     account_dir=account_dir,
@@ -148,6 +156,11 @@ class TestChatRealtimeName2IdSync(unittest.TestCase):
                     (10, 10010, 1, 10, 2, 1710000010, "old", None, None),
                 )
                 conn.commit()
+                source = sqlite3.connect(":memory:")
+                self.addCleanup(source.close)
+                source.row_factory = sqlite3.Row
+                conn.backup(source)
+                source.execute(f'DELETE FROM "{table_name}"')
             finally:
                 conn.close()
 
@@ -171,26 +184,17 @@ class TestChatRealtimeName2IdSync(unittest.TestCase):
             finally:
                 session_conn.close()
 
-            def _fake_exec_query(_handle, *, kind, path, sql):
-                self.assertEqual(kind, "message")
-                self.assertTrue(str(path).endswith("message_0.db"))
-                if "COUNT(1)" in sql:
-                    return [{"c": 2, "mx": 2}]
-                raise AssertionError(f"Unexpected SQL: {sql}")
+            source.execute(
+                f'INSERT INTO "{table_name}" '
+                "(local_id, server_id, local_type, sort_seq, real_sender_id, create_time, message_content) "
+                "VALUES (11, 10011, 1, 11, 2, 1710000011, 'new message')"
+            )
+            source.execute("PRAGMA query_only = ON")
 
-            live_messages = [
-                {
-                    "local_id": 11,
-                    "server_id": 10011,
-                    "local_type": 1,
-                    "sort_seq": 11,
-                    "real_sender_id": 2,
-                    "create_time": 1710000011,
-                    "message_content": "new message",
-                    "compress_content": None,
-                    "sender_username": username,
-                }
-            ]
+            def _exec_query(_handle, *, kind, path, sql):
+                self.assertEqual(kind, "message")
+                self.assertEqual(path, str(Path(td) / "live_message_0.db"))
+                return [dict(row) for row in source.execute(sql)]
 
             with (
                 patch.object(
@@ -198,30 +202,48 @@ class TestChatRealtimeName2IdSync(unittest.TestCase):
                     "_resolve_db_storage_message_paths",
                     return_value=(Path(td) / "live_message_0.db", Path(td) / "message_resource.db"),
                 ),
-                patch.object(chat_router, "_wcdb_exec_query", side_effect=_fake_exec_query),
-                patch.object(chat_router, "_wcdb_get_messages", side_effect=[list(live_messages)]),
+                patch.object(chat_router, "_wcdb_exec_query", side_effect=_exec_query),
+                patch.object(chat_router, "_wcdb_get_messages", side_effect=AssertionError("unexpected offset scan")),
                 patch.object(chat_router, "_best_effort_upsert_output_name2id_rows") as mock_upsert_name2id,
             ):
-                result = chat_router._sync_chat_realtime_messages_for_table(
-                    account_dir=account_dir,
-                    rt_conn=_DummyConn(),
-                    username=username,
-                    msg_db_path=msg_db_path,
-                    table_name=table_name,
-                    max_scan=50,
-                    backfill_limit=0,
-                )
+                def sync():
+                    return chat_router._sync_chat_realtime_messages_for_table(
+                        account_dir=account_dir,
+                        rt_conn=_DummyConn(),
+                        username=username,
+                        msg_db_path=msg_db_path,
+                        table_name=table_name,
+                        max_scan=50,
+                        backfill_limit=0,
+                    )
+
+                result = sync()
+                with closing(sqlite3.connect(msg_db_path)) as conn:
+                    rows = conn.execute(
+                        f'SELECT local_id, server_id, real_sender_id, create_time, message_content FROM "{table_name}" ORDER BY local_id ASC'
+                    ).fetchall()
+
+                for lid, timestamp in [(12, 1710000001), (13, 1710000011)]:
+                    source.execute("PRAGMA query_only = OFF")
+                    source.execute(
+                        f'INSERT INTO "{table_name}" (local_id, local_type, sort_seq, create_time, message_content) '
+                        "VALUES (?, 1, 5, ?, 'late arrival')", (lid, timestamp),
+                    )
+                    source.execute("PRAGMA query_only = ON")
+                    late = sync()
+                    self.assertEqual((late["inserted"], late["preview"]), (1, "new message"))
+                    with closing(sqlite3.connect(account_dir / "session.db")) as session:
+                        self.assertEqual(
+                            session.execute("SELECT last_msg_locald_id, last_msg_sender, summary FROM SessionTable").fetchall(),
+                            [(11, username, "new message")],
+                        )
+                        self.assertEqual(
+                            session.execute("SELECT local_id, sort_seq, preview FROM session_last_message").fetchall(),
+                            [(11, 11, "new message")],
+                        )
 
             self.assertEqual(result.get("inserted"), 1)
             mock_upsert_name2id.assert_not_called()
-
-            conn = sqlite3.connect(str(msg_db_path))
-            try:
-                rows = conn.execute(
-                    f'SELECT local_id, server_id, real_sender_id, create_time, message_content FROM "{table_name}" ORDER BY local_id ASC'
-                ).fetchall()
-            finally:
-                conn.close()
 
             self.assertEqual(
                 rows,
