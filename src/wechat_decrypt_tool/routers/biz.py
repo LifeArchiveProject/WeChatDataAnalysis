@@ -4,13 +4,13 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional, Any, Dict, List
-import urllib
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel
 
 from ..account_source_policy import account_prefers_decrypted_snapshot
 from ..chat_helpers import _quote_ident, _resolve_account_dir
 from ..media_helpers import _resolve_account_db_storage_dir
+from ..wechat_image_proxy import proxy_wechat_image
 from ..path_fix import PathFixRoute
 from ..logging_config import get_logger
 from ..source_fallback import build_source_fallback_meta
@@ -335,21 +335,11 @@ def parse_pay_xml(xml_str: str, local_id: int) -> Optional[Dict[str, Any]]:
         logger.error(error_msg)
         return None
 
+
 @router.get("/api/biz/proxy_image", summary="代理请求微信服务号图片")
-def proxy_biz_image(url: str):
-    if not url:
-        return Response(status_code=400)
-    try:
-        req = urllib.request.Request(url, headers={
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-        })
-        with urllib.request.urlopen(req, timeout=10) as response:
-            content = response.read()
-            content_type = response.headers.get('Content-Type', 'image/jpeg')
-            return Response(content=content, media_type=content_type)
-    except Exception as e:
-        logger.error(f"[biz] 代理图片失败: {url} -> {e}")
-        return Response(status_code=500)
+async def proxy_biz_image(url: str) -> Response:
+    return await proxy_wechat_image(url, article=False)
+
 
 # 接口 1：获取全部的服务号/公众号的信息
 @router.get("/api/biz/list", summary="获取全部服务号/公众号列表")
