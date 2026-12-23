@@ -544,7 +544,7 @@
                 v-if="!hasWebExportFolder"
                 class="chat-export-primary-button chat-export-primary-button--compact"
                 :href="getExportDownloadUrl(exportJob.exportId)"
-                target="_blank"
+                download
               >
                 下载 ZIP
               </a>
