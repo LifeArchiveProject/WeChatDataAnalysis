@@ -151,6 +151,7 @@ async function smokeRuntime(packageRoot, tempRoot) {
         WECHAT_TOOL_OUTPUT_DIR: path.join(tempRoot, "output"),
         WECHAT_TOOL_HOST: "127.0.0.1",
         WECHAT_TOOL_PORT: String(port),
+        WECHAT_TOOL_DESKTOP_SESSION: require("node:crypto").randomBytes(32).toString("hex"),
         WECHAT_TOOL_NATIVE_CORE_MODE: "required",
       },
     });

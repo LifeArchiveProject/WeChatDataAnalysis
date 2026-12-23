@@ -60,9 +60,9 @@ async function loadWithRedirect(win, url, timeoutMs = 5000, navigationTimeoutMs 
 
 function resolveDesktopUiUrl({ startUrl, backendUrl, isPackaged, staticUi }) {
   // 静态模式跟随已经就绪的后端端口，不继承失效的开发服务器地址。
-  if (staticUi) return backendUrl;
+  if (isPackaged || staticUi) return backendUrl;
   const explicit = String(startUrl || '').trim();
-  return explicit || (isPackaged ? backendUrl : 'http://localhost:3000');
+  return explicit || 'http://localhost:3000';
 }
 
 module.exports = { loadWithRedirect, isInternalRedirect, resolveDesktopUiUrl };

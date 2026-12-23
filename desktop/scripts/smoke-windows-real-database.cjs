@@ -531,8 +531,12 @@ function getFreePort() {
   });
 }
 
+const backendSessions = new Map();
+
 function requestBuffer(port, method, requestPath, body = null, maximumBytes = MAX_HTTP_BYTES) {
   return new Promise((resolve, reject) => {
+    const session = backendSessions.get(port);
+    if (!session) throw new Error("Packaged backend session unavailable.");
     const encoded = body === null ? null : Buffer.from(JSON.stringify(body), "utf8");
     const request = http.request(
       {
@@ -541,9 +545,10 @@ function requestBuffer(port, method, requestPath, body = null, maximumBytes = MA
         path: requestPath,
         method,
         timeout: 180_000,
-        headers: encoded
-          ? { "Content-Type": "application/json", "Content-Length": String(encoded.length) }
-          : {},
+        headers: {
+          Authorization: `Bearer ${session}`,
+          ...(encoded ? { "Content-Type": "application/json", "Content-Length": String(encoded.length) } : {}),
+        },
       },
       (response) => {
         const chunks = [];
@@ -794,11 +799,16 @@ function createIsolatedBackendEnvironment(env, overrides) {
 }
 
 async function startPackagedBackend(runtime, childEnv, port, stdout, stderr) {
+  const session = crypto.randomBytes(32).toString("hex");
   const processHandle = spawn(runtime.backend, [], {
     cwd: path.dirname(runtime.backend),
     windowsHide: true,
     stdio: ["ignore", stdout, stderr],
-    env: { ...childEnv, WECHAT_TOOL_PORT: String(port) },
+    env: { ...childEnv, WECHAT_TOOL_PORT: String(port), WECHAT_TOOL_DESKTOP_SESSION: session },
+  });
+  backendSessions.set(port, session);
+  processHandle.once("close", () => {
+    if (backendSessions.get(port) === session) backendSessions.delete(port);
   });
   try {
     await waitForBackend(processHandle, port);

@@ -507,6 +507,8 @@ async function runPackagedRuntimeSmoke(appPath) {
     ]) {
       delete backendEnv[name];
     }
+    const session = crypto.randomBytes(32).toString("hex");
+    backendEnv.WECHAT_TOOL_DESKTOP_SESSION = session;
     backendProc = startProcess(backend, [], { cwd: path.dirname(backend), env: backendEnv });
     backendProc.once("exit", (code, signal) => {
       if (code && code !== 0) process.stderr.write(backendProc.output());
@@ -515,7 +517,9 @@ async function runPackagedRuntimeSmoke(appPath) {
     assert.equal(health.statusCode, 200, health.text || backendProc.output());
     assert.equal(health.body?.status, "healthy");
     assert.equal(health.body?.service, "微信解密工具");
-    const capabilities = await waitForJson(`http://127.0.0.1:${backendPort}/api/system/platform`);
+    const capabilities = await waitForJson(`http://127.0.0.1:${backendPort}/api/system/platform`, {
+      headers: { Authorization: `Bearer ${session}` },
+    });
     assert.equal(capabilities.statusCode, 200, capabilities.text || backendProc.output());
     assert.equal(capabilities.body?.platform, "macos");
     const capabilityEvidence = JSON.stringify(capabilities.body || {});

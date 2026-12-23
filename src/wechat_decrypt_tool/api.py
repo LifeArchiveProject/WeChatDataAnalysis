@@ -5,13 +5,13 @@ import os
 from pathlib import Path
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.responses import FileResponse
 from starlette.staticfiles import StaticFiles
 
-from .logging_config import setup_logging, get_logger, install_sensitive_query_log_filter
+from .http_access import HttpAccessMiddleware, server_access
+from .logging_config import setup_logging, get_logger
 
 # 初始化日志系统
 setup_logging()
@@ -62,21 +62,9 @@ app = FastAPI(
 # 设置自定义路由类
 app.router.route_class = PathFixRoute
 
-# Enable CORS for React frontend
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 
 @app.middleware("http")
 async def _log_server_errors(request: Request, call_next):
-    # Uvicorn applies its logging config after this module is imported. Reinstall
-    # the idempotent filter before access logging runs for each request.
-    install_sensitive_query_log_filter()
     return await log_server_errors_middleware(request_logger, request, call_next)
 
 
@@ -125,6 +113,7 @@ async def _record_content_free_product_events(request: Request, call_next):
 
 
 app.add_middleware(ChatRequestPerfMiddleware, logger=request_logger)
+app.add_middleware(HttpAccessMiddleware)
 
 
 app.include_router(_health_router)
@@ -342,7 +331,8 @@ if __name__ == "__main__":
     from .native_core_client import configure_native_core_entrypoint
     from .runtime_settings import default_backend_host, read_effective_backend_port
 
+    options = server_access().server_options()
     configure_native_core_entrypoint()
     host = os.environ.get("WECHAT_TOOL_HOST", default_backend_host())
     port, _ = read_effective_backend_port(default=10392)
-    uvicorn.run(app, host=host, port=port, log_config=None)
+    uvicorn.run(app, host=host, port=port, log_config=None, **options)

@@ -4,6 +4,7 @@ import asyncio
 import ipaddress
 import os
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -13,6 +14,7 @@ import httpx
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from starlette.requests import Request
 
+from ..http_access import server_access
 from ..logging_config import get_log_file_path, get_logger
 from ..path_fix import PathFixRoute
 from ..runtime_settings import (
@@ -114,13 +116,16 @@ def _is_port_available(port: int, host: str) -> bool:
 
 async def _wait_for_backend_ready(health_url: str, timeout_s: float = 30.0) -> bool:
     started = time.time()
-    async with httpx.AsyncClient(timeout=1.0) as client:
+    access = server_access()
+    auth = ("wcda", access.remote_password) if access.remote else None
+    verify = ssl.create_default_context() if access.remote else True
+    async with httpx.AsyncClient(timeout=1.0, auth=auth, trust_env=False, verify=verify) as client:
         while time.time() - started < timeout_s:
             try:
                 resp = await client.get(health_url)
-                if resp.status_code < 500:
+                if resp.status_code == 200 and resp.json() == {"status": "healthy", "service": "微信解密工具"}:
                     return True
-            except Exception:
+            except (httpx.HTTPError, ValueError):
                 pass
             await asyncio.sleep(0.3)
     return False
@@ -128,6 +133,9 @@ async def _wait_for_backend_ready(health_url: str, timeout_s: float = 30.0) -> b
 
 def _spawn_backend_process(next_port: int, next_host: str | None = None) -> subprocess.Popen:
     env = os.environ.copy()
+    access = server_access()
+    if access.remote:
+        env["WECHAT_TOOL_REMOTE_PASSWORD"] = access.remote_password
     env["WECHAT_TOOL_PORT"] = str(int(next_port))
     env["WECHAT_TOOL_HOST"] = str(next_host or _get_backend_bind_host())
 
@@ -227,6 +235,10 @@ async def set_backend_port(payload: dict, request: Request, background_tasks: Ba
     if not _is_loopback_client(request):
         raise HTTPException(status_code=403, detail="仅允许本机访问该接口")
 
+    access = server_access()
+    if access.desktop:
+        raise HTTPException(status_code=403, detail="请在桌面应用的设置中切换端口。")
+
     global _PORT_CHANGE_IN_PROGRESS
     if _PORT_CHANGE_IN_PROGRESS:
         raise HTTPException(status_code=409, detail="端口切换中，请稍后重试")
@@ -240,15 +252,17 @@ async def set_backend_port(payload: dict, request: Request, background_tasks: Ba
         raise HTTPException(status_code=400, detail="端口无效：请输入 1-65535 的整数")
 
     current_port, _ = read_effective_backend_port(default=DEFAULT_BACKEND_PORT)
+    host = request.scope["server"][0] if access.remote else _get_backend_access_host()
+    scheme = "https" if access.remote else "http"
+    ui_url = f"{scheme}://{_format_host_for_url(host)}:{next_port}/"
     if next_port == int(current_port):
         write_backend_port_setting(next_port)
         env_file = write_backend_port_env_file(next_port)
-        host = _format_host_for_url(_get_backend_access_host())
         return {
             "success": True,
             "changed": False,
             "port": next_port,
-            "ui_url": f"http://{host}:{next_port}/",
+            "ui_url": ui_url,
             "env_file": str(env_file) if env_file else None,
         }
 
@@ -264,10 +278,12 @@ async def set_backend_port(payload: dict, request: Request, background_tasks: Ba
         except Exception as e:
             raise HTTPException(status_code=500, detail=f"启动新后端进程失败：{e}")
 
-        access_host = _get_backend_access_host()
-        health_url = f"http://{_format_host_for_url(access_host)}:{next_port}/api/health"
-        ok = await _wait_for_backend_ready(health_url, timeout_s=30.0)
-        if not ok:
+        health_url = ui_url + "api/health"
+        try:
+            ok = await _wait_for_backend_ready(health_url, timeout_s=30.0)
+        except (OSError, ValueError):
+            ok = False
+        if not ok or proc.poll() is not None:
             try:
                 if proc and proc.poll() is None:
                     proc.terminate()
@@ -281,12 +297,11 @@ async def set_backend_port(payload: dict, request: Request, background_tasks: Ba
 
         background_tasks.add_task(_exit_process_after, 0.2)
 
-        host = _format_host_for_url(access_host)
         return {
             "success": True,
             "changed": True,
             "port": next_port,
-            "ui_url": f"http://{host}:{next_port}/",
+            "ui_url": ui_url,
             "env_file": str(env_file) if env_file else None,
         }
     finally:

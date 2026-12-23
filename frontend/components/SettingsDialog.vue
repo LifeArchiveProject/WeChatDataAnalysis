@@ -140,6 +140,9 @@
                     </button>
                   </div>
                 </div>
+                <div v-if="backendUiAddress" role="status" class="mt-2 text-[11px] leading-relaxed text-[var(--app-text-secondary)]">
+                  后端端口已切换。请将 <code class="select-all">{{ backendUiAddress }}</code> 复制到浏览器地址栏打开。
+                </div>
                 <ErrorNotice v-if="desktopBackendPortError" :message="desktopBackendPortError" compact manual class="mt-1.5 text-[11px] text-red-600" />
               </div>
 
@@ -751,6 +754,7 @@ const desktopBackendPortInput = ref('')
 const desktopBackendPortLoading = ref(false)
 const desktopBackendPortApplying = ref(false)
 const desktopBackendPortError = ref('')
+const backendUiAddress = ref('')
 const desktopBackendPortDefault = ref(10392)
 
 const desktopOutputDir = ref('')
@@ -1080,7 +1084,7 @@ const waitForBackendHealth = async (timeoutMs = 30_000) => {
   while (true) {
     try {
       const r = await fetch(healthUrl, { method: 'GET' })
-      if (r && r.status < 500) return
+      if (r?.status === 200) return
     } catch {}
     if (Date.now() - startedAt > timeoutMs) throw new Error(`后端启动超时：${healthUrl}`)
     await new Promise((resolve) => setTimeout(resolve, 400))
@@ -1895,6 +1899,11 @@ const applyDesktopBackendPort = async () => {
     if (protocol !== 'http:' && protocol !== 'https:') protocol = 'http:'
     const host = String(window.location?.hostname || '').trim() || '127.0.0.1'
     const nextOrigin = `${protocol}//${host}:${n}`
+    if (isUiServedByBackend) {
+      // The new listener cannot trust requests or navigations from the old port.
+      if (n !== uiPort) backendUiAddress.value = nextOrigin
+      return
+    }
     writeApiBaseOverride(`${nextOrigin}/api`)
     invalidateApiBaseCache()
 
@@ -1903,20 +1912,13 @@ const applyDesktopBackendPort = async () => {
       while (true) {
         try {
           const r = await fetch(healthUrl, { method: 'GET' })
-          if (r && r.status < 500) return
+          if (r?.status === 200) return
         } catch {}
         if (Date.now() - startedAt > timeoutMs) throw new Error(`后端启动超时：${healthUrl}`)
         await new Promise((r) => setTimeout(r, 300))
       }
     }
     await waitForHealth(`${nextOrigin}/api/health`, 30_000)
-
-    if (isUiServedByBackend) {
-      const nextUrl = new URL(window.location.href)
-      nextUrl.port = String(n)
-      window.location.href = nextUrl.toString()
-      return
-    }
 
     try {
       window.location.reload()

@@ -32,6 +32,7 @@ import wechat_decrypt_tool
 from wechat_decrypt_tool.desktop_parent_watchdog import (
     start_desktop_parent_watchdog_from_env,
 )
+from wechat_decrypt_tool.http_access import server_access
 from wechat_decrypt_tool.native_core_client import configure_native_core_entrypoint
 from wechat_decrypt_tool.runtime_settings import (
     read_effective_backend_host,
@@ -41,6 +42,8 @@ from wechat_decrypt_tool.runtime_settings import (
 
 def main():
     """启动微信解密工具API服务"""
+    access = server_access()
+    options = access.server_options()
     start_desktop_parent_watchdog_from_env()
     configure_native_core_entrypoint()
     host, host_source = read_effective_backend_host(default="127.0.0.1")
@@ -68,12 +71,14 @@ def main():
     except UnicodeEncodeError:
         # 标准输出的编码表示不了仓库路径时，退回转义形式，不让这行诊断信息中断启动。
         print(f"代码来源: {ascii(code_source)}")
-    print(f"API文档: http://{access_host}:{port}/docs")
-    print(f"健康检查: http://{access_host}:{port}/api/health")
+    scheme = "https" if access.remote else "http"
+    print(f"API文档: {scheme}://{access_host}:{port}/docs")
+    print(f"健康检查: {scheme}://{access_host}:{port}/api/health")
     print("按 Ctrl+C 停止服务")
     print("=" * 60)
-    
-    enable_reload = os.environ.get("WECHAT_TOOL_RELOAD", "0") == "1"
+
+    # Reload workers cannot inherit the consumed session credentials.
+    enable_reload = not (access.remote or access.desktop) and os.environ.get("WECHAT_TOOL_RELOAD", "0") == "1"
 
     # 启动API服务
     uvicorn.run(
@@ -90,7 +95,8 @@ def main():
             ".venv/*",
             ".venv/**",
         ] if enable_reload else None,
-        log_level="info"
+        log_level="info",
+        **options,
     )
 
 if __name__ == "__main__":

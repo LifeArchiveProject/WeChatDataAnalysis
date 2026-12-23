@@ -21,6 +21,8 @@ const { spawn, spawnSync } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
 const http = require("http");
+const https = require("https");
+const { backendUrl, createBackendSession, rendererHeaders } = require("./backend-session.cjs");
 const net = require("net");
 const os = require("os");
 const path = require("path");
@@ -63,8 +65,12 @@ const DEFAULT_BACKEND_HOST = "127.0.0.1";
 const LAN_BACKEND_HOST = "0.0.0.0";
 const DEFAULT_BACKEND_PORT = parsePort(process.env.WECHAT_TOOL_PORT) ?? 10392;
 const DESKTOP_TITLEBAR_HEIGHT = 32;
+const remotePassword = process.env.WECHAT_TOOL_REMOTE_PASSWORD;
+delete process.env.WECHAT_TOOL_REMOTE_PASSWORD;
+delete process.env.WECHAT_TOOL_DESKTOP_SESSION;
 
 let backendProc = null;
+let readySession = null;
 let resolvedDataDir = null;
 let mainWindow = null;
 let mainWindowLaunchPromise = null;
@@ -134,26 +140,11 @@ function parsePort(value) {
   return n;
 }
 
-function formatHostForUrl(host) {
-  const h = String(host || "").trim();
-  if (!h) return "127.0.0.1";
-  // IPv6 literals must be wrapped in brackets in URLs.
-  if (h.includes(":") && !(h.startsWith("[") && h.endsWith("]"))) return `[${h}]`;
-  return h;
-}
-
 function getBackendBindHost() {
   const envHost = String(process.env.WECHAT_TOOL_HOST || "").trim();
   if (envHost === LAN_BACKEND_HOST || envHost === "::") return LAN_BACKEND_HOST;
   if (envHost === DEFAULT_BACKEND_HOST || envHost === "localhost" || envHost === "::1") return DEFAULT_BACKEND_HOST;
   return DEFAULT_BACKEND_HOST;
-}
-
-function getBackendAccessHost() {
-  // 0.0.0.0 / :: are fine bind hosts, but not a reachable client destination.
-  const host = String(getBackendBindHost() || "").trim();
-  if (host === "0.0.0.0" || host === "::") return "127.0.0.1";
-  return host || "127.0.0.1";
 }
 
 function getBackendPort() {
@@ -176,12 +167,6 @@ function setBackendPortSetting(nextPort) {
   return p;
 }
 
-function getBackendHealthUrl() {
-  const host = formatHostForUrl(getBackendAccessHost());
-  const port = getBackendPort();
-  return `http://${host}:${port}/api/health`;
-}
-
 function getBackendStartupTimeoutMs() {
   return resolveBackendStartupTimeoutMs({
     isPackaged: app.isPackaged,
@@ -190,9 +175,7 @@ function getBackendStartupTimeoutMs() {
 }
 
 function getBackendUiUrl() {
-  const host = formatHostForUrl(getBackendAccessHost());
-  const port = getBackendPort();
-  return `http://${host}:${port}/`;
+  return backendUrl(getBackendPort(), process.env.WECHAT_TOOL_ALLOW_REMOTE_CALLS);
 }
 
 function getDesktopUiUrl() {
@@ -2047,6 +2030,7 @@ function clearLegacyWcdbEnvironment(targetEnv = process.env) {
 function startBackend() {
   if (backendProc && backendProc.exitCode == null) return backendProc;
   backendProc = null;
+  readySession = null;
 
   const resolvedDataPath = resolveDataDir() || getUserDataDir() || repoRoot();
   const resolvedOutputPath = resolveOutputDir() || getDefaultOutputDir() || path.join(resolvedDataPath, "output");
@@ -2096,12 +2080,15 @@ function startBackend() {
       throw new Error(`Packaged backend not found: ${backendExe}. Run the platform backend build before packaging.`);
     }
     const backendCwd = path.dirname(backendExe);
+    const desktopSession = createBackendSession(getBackendUiUrl(), env);
+    if (remotePassword && getBackendUiUrl().startsWith("https:")) env.WECHAT_TOOL_REMOTE_PASSWORD = remotePassword;
     backendProc = spawn(backendExe, [], {
       cwd: backendCwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
+    backendProc.desktopSession = desktopSession;
     attachBackendStdio(backendProc, getBackendStdioLogPath(env.WECHAT_TOOL_DATA_DIR));
   } else {
     // The desktop backend only needs runtime dependencies. Letting `uv run`
@@ -2130,7 +2117,10 @@ function startBackend() {
     if (!backendSpawnSucceeded && backendProc === proc) backendProc = null;
   });
   proc.on("exit", (code, signal) => {
-    if (backendProc === proc) backendProc = null;
+    if (backendProc === proc) {
+      readySession = null;
+      backendProc = null;
+    }
     // eslint-disable-next-line no-console
     console.log(`[backend] exited code=${code} signal=${signal}`);
     logMain(`[backend] exited code=${code} signal=${signal}`);
@@ -2140,6 +2130,7 @@ function startBackend() {
 }
 
 function stopBackend() {
+  readySession = null;
   if (!backendProc) return;
 
   const pid = backendProc.pid;
@@ -2213,7 +2204,8 @@ async function restartBackend({ timeoutMs = getBackendStartupTimeoutMs() } = {})
 
 function httpGet(url) {
   return new Promise((resolve, reject) => {
-    const req = http.get(url, (res) => {
+    const transport = url.startsWith("https:") ? https : http;
+    const req = transport.get(url, (res) => {
       const chunks = [];
       let totalBytes = 0;
       let tooLarge = false;
@@ -2242,8 +2234,8 @@ function httpGet(url) {
   });
 }
 
-async function waitForBackend({ timeoutMs, healthUrl } = {}) {
-  const url = String(healthUrl || getBackendHealthUrl()).trim();
+async function waitForBackend({ timeoutMs } = {}) {
+  const url = `${getBackendUiUrl()}api/health`;
   const effectiveTimeoutMs =
     Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : getBackendStartupTimeoutMs();
   const startedAt = Date.now();
@@ -2270,8 +2262,10 @@ async function waitForBackend({ timeoutMs, healthUrl } = {}) {
         isBackendHealthResponse(response) &&
         procDuringRequest &&
         backendProc === procDuringRequest &&
-        procDuringRequest.exitCode == null
+        procDuringRequest.exitCode == null &&
+        (!app.isPackaged || procDuringRequest.desktopSession.owns(url))
       ) {
+        readySession = procDuringRequest.desktopSession || null;
         logMain(
           `[main] backend ready pid=${backendProc?.pid || "?"} elapsedMs=${Date.now() - startedAt} url=${url}`
         );
@@ -2456,6 +2450,19 @@ function createMainWindow() {
       devTools: true,
     },
   });
+
+  if (app.isPackaged) {
+    const contents = win.webContents;
+    const preventExternalNavigation = (event, url) => {
+      if (!readySession?.owns(url)) event.preventDefault();
+    };
+    contents.on("will-navigate", preventExternalNavigation);
+    contents.on("will-redirect", preventExternalNavigation);
+    contents.session.webRequest.onBeforeSendHeaders((details, callback) => {
+      const ownerId = mainWindow === win && !win.isDestroyed() ? contents.id : null;
+      callback({ requestHeaders: rendererHeaders(details, ownerId, readySession) });
+    });
+  }
 
   win.on("close", (event) => {
     // In packaged builds, we default to "close -> minimize to tray" unless the user opts out.

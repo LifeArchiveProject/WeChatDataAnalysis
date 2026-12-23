@@ -23,6 +23,7 @@ import uvicorn
 from wechat_decrypt_tool.desktop_parent_watchdog import (
     start_desktop_parent_watchdog_from_env,
 )
+from wechat_decrypt_tool.http_access import server_access
 from wechat_decrypt_tool.native_core_client import configure_native_core_entrypoint
 from wechat_decrypt_tool.runtime_settings import (
     default_backend_host,
@@ -97,6 +98,7 @@ def main() -> None:
         _run_sns_wasm_smoke()
         return
 
+    options = server_access().server_options()
     start_desktop_parent_watchdog_from_env()
     configure_native_core_entrypoint()
     from wechat_decrypt_tool.api import app
@@ -104,7 +106,7 @@ def main() -> None:
     host, _ = read_effective_backend_host(default=default_backend_host())
     port, _ = read_effective_backend_port(default=10392)
     # 保留应用已经安装的文件 handler 和脱敏过滤器。
-    uvicorn.run(app, host=host, port=port, log_level="info", log_config=None)
+    uvicorn.run(app, host=host, port=port, log_level="info", log_config=None, **options)
 
 
 if __name__ == "__main__":

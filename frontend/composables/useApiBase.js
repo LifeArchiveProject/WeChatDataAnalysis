@@ -12,6 +12,9 @@ const shouldIgnoreStoredOverride = () => {
 export const useApiBase = () => {
   if (typeof window !== 'undefined' && _clientCache) return _clientCache
 
+  // A stored override can still point to a previous desktop session's port.
+  if (!import.meta.dev && typeof window !== 'undefined' && window.wechatDesktop?.__brand) return '/api'
+
   // useRuntimeConfig() requires the Nuxt app context, which is only
   // guaranteed during synchronous setup.  On the client we cache the
   // result so later (context-less) calls still work.
