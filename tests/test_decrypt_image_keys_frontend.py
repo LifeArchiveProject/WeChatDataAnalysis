@@ -42,6 +42,10 @@ def test_auto_fetch_reports_local_parsing_outcomes():
     assert "本地解析图片密钥失败" in source
     assert "云端获取图片密钥失败" not in source
     assert "网络请求失败，请手动填写图片密钥" not in source
+    assert "云端解析" not in source
+    assert "远端候选" not in source
+    assert "图片密钥仅在本地解析" in source
+    assert "如果输入框为空，请手动填写" in source
 
 
 def test_complete_manual_image_keys_are_not_overwritten_by_auto_fetch():

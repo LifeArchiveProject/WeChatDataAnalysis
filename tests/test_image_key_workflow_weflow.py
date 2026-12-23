@@ -71,11 +71,8 @@ def test_verified_weflow_resolver_wins_and_persists_canonical_account(tmp_path: 
         key_service, "resolve_local_image_key", return_value=resolution
     ) as resolver_mock, mock.patch.object(
         key_service, "upsert_account_keys_in_store"
-    ) as upsert_mock, mock.patch.object(
-        key_service,
-        "fetch_and_save_remote_keys",
-        new=mock.AsyncMock(side_effect=AssertionError("remote must not run")),
-    ):
+    ) as upsert_mock:
+        assert not hasattr(key_service, "fetch_and_save_remote_keys")
         result = asyncio.run(
             key_service.get_image_key_integrated_workflow(
                 "wxid_demo", db_storage_path=str(wxid_dir / "db_storage")
@@ -124,11 +121,8 @@ def test_native_pair_is_accepted_only_after_v2_verification_for_custom_folder(tm
         key_service, "resolve_local_image_key", return_value=None
     ) as resolver_mock, mock.patch.object(
         key_service, "upsert_account_keys_in_store"
-    ) as upsert_mock, mock.patch.object(
-        key_service,
-        "fetch_and_save_remote_keys",
-        new=mock.AsyncMock(side_effect=AssertionError("remote must not run")),
-    ):
+    ) as upsert_mock:
+        assert not hasattr(key_service, "fetch_and_save_remote_keys")
         result = asyncio.run(
             key_service.get_image_key_integrated_workflow(
                 "custom_account", db_storage_path=str(wxid_dir / "db_storage")
@@ -146,17 +140,10 @@ def test_native_pair_is_accepted_only_after_v2_verification_for_custom_folder(tm
     assert set(persisted["aliases"]) == {"wxid_internal"}
 
 
-def test_unverified_native_name_match_does_not_persist_and_remote_is_last(tmp_path: Path) -> None:
+def test_unverified_native_name_match_requires_manual_entry_without_persisting(tmp_path: Path) -> None:
     wxid_dir = tmp_path / "xwechat_files" / "wxid_demo_abcd"
     wxid_dir.mkdir(parents=True)
     empty_scan = TemplateScanResult(templates=(), inferred_xor_key=None, used_fallback=False, files_scanned=0)
-    remote_result = {
-        "wxid": "wxid_demo_abcd",
-        "xor_key": "0x8A",
-        "aes_key": "1234567890abcdef",
-        "source": "remote_api",
-        "verified": False,
-    }
 
     with mock.patch.object(
         key_service, "_resolve_wxid_dir_for_image_key", return_value=wxid_dir
@@ -174,19 +161,15 @@ def test_unverified_native_name_match_does_not_persist_and_remote_is_last(tmp_pa
         key_service, "resolve_local_image_key", return_value=None
     ), mock.patch.object(
         key_service, "upsert_account_keys_in_store"
-    ) as upsert_mock, mock.patch.object(
-        key_service, "fetch_and_save_remote_keys", new=mock.AsyncMock(return_value=remote_result)
-    ) as remote_mock:
-        result = asyncio.run(
-            key_service.get_image_key_integrated_workflow(
-                "wxid_demo", db_storage_path=str(wxid_dir / "db_storage")
+    ) as upsert_mock:
+        with pytest.raises(RuntimeError, match="未能在本地验证图片密钥，请手动填写"):
+            asyncio.run(
+                key_service.get_image_key_integrated_workflow(
+                    "wxid_demo", db_storage_path=str(wxid_dir / "db_storage")
+                )
             )
-        )
 
-    remote_mock.assert_awaited_once()
     upsert_mock.assert_not_called()
-    assert result["source"] == "remote_api"
-    assert result["verified"] is False
 
 
 def test_verified_cache_bound_to_current_wxid_dir_skips_all_probes(tmp_path: Path) -> None:
@@ -216,11 +199,8 @@ def test_verified_cache_bound_to_current_wxid_dir_skips_all_probes(tmp_path: Pat
         key_service, "try_get_local_image_keys", side_effect=AssertionError("cache should win")
     ), mock.patch.object(
         key_service, "scan_v2_templates", return_value=empty_scan
-    ), mock.patch.object(
-        key_service,
-        "fetch_and_save_remote_keys",
-        new=mock.AsyncMock(side_effect=AssertionError("cache should win")),
     ):
+        assert not hasattr(key_service, "fetch_and_save_remote_keys")
         result = asyncio.run(
             key_service.get_image_key_integrated_workflow(
                 "wxid_demo", db_storage_path=str(wxid_dir / "db_storage")
@@ -269,58 +249,8 @@ def test_verified_derived_cache_is_rechecked_against_newest_template(tmp_path: P
     assert key_service._verified_image_key_cache_matches_templates(current_cache, scan)
 
 
-@pytest.mark.parametrize(
-    "remote_payload",
-    [
-        {"xorKey": "not-a-key", "aesKey": "1234567890abcdef"},
-        {"xorKey": "138", "aesKey": "too-short"},
-        {"xorKey": "999", "aesKey": "1234567890abcdef"},
-    ],
-)
-def test_remote_invalid_key_payload_is_never_persisted(
-    tmp_path: Path,
-    remote_payload: dict[str, str],
-) -> None:
-    wxid_dir = tmp_path / "xwechat_files" / "wxid_demo_abcd"
-    (wxid_dir / "db_storage").mkdir(parents=True)
+@pytest.mark.parametrize("private_field", ["weixinIDFolder", "fileBytes", "crcBytes"])
+def test_image_key_lookup_cannot_send_private_fields_or_persist_a_remote_response(private_field: str) -> None:
+    from test_image_key_privacy import assert_private_local_miss
 
-    class FakeResponse:
-        status_code = 200
-
-        @staticmethod
-        def json():
-            return remote_payload
-
-    class FakeAsyncClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, exc_type, exc, tb):
-            return False
-
-        async def post(self, *args, **kwargs):
-            return FakeResponse()
-
-    with mock.patch.object(
-        key_service, "_resolve_wxid_dir_for_image_key", return_value=wxid_dir
-    ), mock.patch.object(
-        key_service,
-        "get_wechat_internal_global_config",
-        side_effect=[b"global-config", b"crc"],
-    ), mock.patch.object(
-        key_service.httpx, "AsyncClient", FakeAsyncClient
-    ), mock.patch.object(
-        key_service, "upsert_account_keys_in_store"
-    ) as upsert_mock:
-        with pytest.raises(RuntimeError, match="不完整或格式无效"):
-            asyncio.run(
-                key_service.fetch_and_save_remote_keys(
-                    "wxid_demo",
-                    db_storage_path=str(wxid_dir / "db_storage"),
-                )
-            )
-
-    upsert_mock.assert_not_called()
+    assert_private_local_miss(private_field)

@@ -854,12 +854,12 @@ async def get_image_key(
     wxid_dir: Optional[str] = None,
 ):
     """
-    优先使用 WeFlow 本地机制解析并验真 AES/XOR 密钥：
+    仅使用 WeFlow 本地机制解析并验真 AES/XOR 密钥：
 
     1. 从 kvcomm 文件名枚举候选 code
     2. 对候选 code 与 wxid 组合确定性派生密钥
     3. 使用账号目录内真实 V2 图片验证候选
-    4. 本地未命中时才请求远端，并在可用模板存在时再次本地验真
+    4. 如果本地验证失败，请手动填写图片密钥
     """
     try:
         logger.info(

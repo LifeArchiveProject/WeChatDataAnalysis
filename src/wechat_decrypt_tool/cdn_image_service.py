@@ -1,7 +1,6 @@
 """WxCDN（https://wxcdn.c3o.re）客户端：签发 token、查询额度、兑换、下载媒体。
 
-与 ``key_service.fetch_and_save_remote_keys`` 使用同一份鉴权输入（账号文件夹名 +
-``global_config`` / ``global_config.crc``），Worker 契约见 wxcdn-api.md：
+Worker 契约见 wxcdn-api.md：
 
 1. ``POST /token``（multipart：weixinIDFolder / fileBytes / crcBytes / tokenDuration）
    签发 Bearer token，同时返回 account + quota。

@@ -269,7 +269,7 @@
                 <svg class="w-4 h-4 mr-1 text-[#10AEEF]" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"/>
                 </svg>
-                系统已为您尝试通过【本地算法】或【云端解析】自动获取图片密钥。如果输入框为空，请手动填写。
+                图片密钥仅在本地解析。如果输入框为空，请手动填写。
               </p>
 
               <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1887,9 +1887,7 @@ const tryAutoFetchImageKeys = async (account) => {
       manualKeys.aes_key = fetchedKeys.aes.value
       imageKeysVerified.value = true
       imageKeyInputOrigin.value = 'auto'
-      const successMessage = String(imgRes?.data?.source || '').startsWith('remote_')
-        ? '远端候选已通过本地图片校验！'
-        : '已通过本地解析成功获取图片密钥！'
+      const successMessage = '已通过本地解析成功获取图片密钥！'
       warning.value = successMessage
       setTimeout(() => { if (warning.value === successMessage) warning.value = '' }, 3000)
     } else {

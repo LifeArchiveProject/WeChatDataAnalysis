@@ -228,12 +228,6 @@ class TestKeyServiceImageKeyAccountMatch(unittest.TestCase):
         self.assertIn("v4 unavailable", result["key_v4_error"])
 
     def test_local_image_keys_do_not_match_by_substring(self) -> None:
-        remote_result = {
-            "wxid": "wxid_demo_extra",
-            "xor_key": "0x8A",
-            "aes_key": "BBBBBBBBBBBBBBBB",
-        }
-
         with mock.patch.object(
             key_service,
             "try_get_local_image_keys",
@@ -251,29 +245,16 @@ class TestKeyServiceImageKeyAccountMatch(unittest.TestCase):
         ), mock.patch.object(
             key_service,
             "upsert_account_keys_in_store",
-        ) as upsert_mock, mock.patch.object(
-            key_service,
-            "fetch_and_save_remote_keys",
-            new=mock.AsyncMock(return_value=remote_result),
-        ) as remote_mock:
-            result = asyncio.run(key_service.get_image_key_integrated_workflow("wxid_demo_extra"))
+        ) as upsert_mock:
+            with self.assertRaisesRegex(RuntimeError, "请手动填写"):
+                asyncio.run(key_service.get_image_key_integrated_workflow("wxid_demo_extra"))
+            folder = key_service._resolve_wxid_dir_for_image_key("wxid_demo_extra")
 
-        self.assertEqual(result["wxid"], remote_result["wxid"])
-        self.assertEqual(result["xor_key"], remote_result["xor_key"])
-        self.assertEqual(result["aes_key"], remote_result["aes_key"])
-        self.assertEqual(result["source"], "remote_api")
-        self.assertFalse(result["verified"])
-        remote_mock.assert_awaited_once_with(
-            "wxid_demo_extra", wxid_dir=None, db_storage_path=None, persist=False
-        )
+        self.assertEqual(folder.name, "wxid_demo_extra")
+        self.assertNotIn("wxid_demo", key_service._image_key_account_match_variants(folder.name))
         upsert_mock.assert_not_called()
 
     def test_exact_native_account_match_still_requires_v2_verification(self) -> None:
-        remote_result = {
-            "wxid": "wxid_demo_extra",
-            "xor_key": "0x8A",
-            "aes_key": "BBBBBBBBBBBBBBBB",
-        }
         with mock.patch.object(
             key_service,
             "try_get_local_image_keys",
@@ -292,28 +273,16 @@ class TestKeyServiceImageKeyAccountMatch(unittest.TestCase):
         ), mock.patch.object(
             key_service,
             "upsert_account_keys_in_store",
-        ) as upsert_mock, mock.patch.object(
-            key_service,
-            "fetch_and_save_remote_keys",
-            new=mock.AsyncMock(return_value=remote_result),
-        ) as remote_mock:
-            result = asyncio.run(key_service.get_image_key_integrated_workflow("wxid_demo_extra"))
+        ) as upsert_mock:
+            with self.assertRaisesRegex(RuntimeError, "请手动填写"):
+                asyncio.run(key_service.get_image_key_integrated_workflow("wxid_demo_extra"))
+            folder = key_service._resolve_wxid_dir_for_image_key("wxid_demo_extra")
 
-        self.assertEqual(result["wxid"], "wxid_demo_extra")
-        self.assertEqual(result["xor_key"], "0x8A")
-        self.assertEqual(result["aes_key"], "BBBBBBBBBBBBBBBB")
-        self.assertFalse(result["verified"])
-        remote_mock.assert_awaited_once_with(
-            "wxid_demo_extra", wxid_dir=None, db_storage_path=None, persist=False
-        )
+        self.assertEqual(folder.name, "wxid_demo_extra")
+        self.assertEqual(key_service._image_key_account_match_variants(folder.name), {"wxid_demo_extra"})
         upsert_mock.assert_not_called()
 
     def test_suffixed_native_account_match_still_requires_v2_verification(self) -> None:
-        remote_result = {
-            "wxid": "wxid_demo_8d63",
-            "xor_key": "0x2C",
-            "aes_key": "AAAAAAAAAAAAAAAA",
-        }
         with mock.patch.object(
             key_service,
             "try_get_local_image_keys",
@@ -331,90 +300,32 @@ class TestKeyServiceImageKeyAccountMatch(unittest.TestCase):
         ), mock.patch.object(
             key_service,
             "upsert_account_keys_in_store",
-        ) as upsert_mock, mock.patch.object(
-            key_service,
-            "fetch_and_save_remote_keys",
-            new=mock.AsyncMock(return_value=remote_result),
-        ) as remote_mock:
-            result = asyncio.run(key_service.get_image_key_integrated_workflow("wxid_demo"))
+        ) as upsert_mock:
+            with self.assertRaisesRegex(RuntimeError, "请手动填写"):
+                asyncio.run(key_service.get_image_key_integrated_workflow("wxid_demo"))
+            folder = key_service._resolve_wxid_dir_for_image_key("wxid_demo")
 
-        self.assertEqual(result["wxid"], "wxid_demo_8d63")
-        self.assertEqual(result["xor_key"], "0x2C")
-        self.assertEqual(result["aes_key"], "AAAAAAAAAAAAAAAA")
-        self.assertFalse(result["verified"])
-        remote_mock.assert_awaited_once_with(
-            "wxid_demo", wxid_dir=None, db_storage_path=None, persist=False
-        )
+        self.assertEqual(folder.name, "wxid_demo_8d63")
+        self.assertEqual(key_service._image_key_account_match_variants(folder.name), {"wxid_demo_8d63", "wxid_demo"})
         upsert_mock.assert_not_called()
 
-    def test_fetch_remote_keys_can_use_db_storage_path_without_decrypted_output(self) -> None:
+    def test_local_miss_can_use_db_storage_path_without_decrypted_output(self) -> None:
         with TemporaryDirectory() as temp_dir:
             wxid_dir = Path(temp_dir) / "xwechat_files" / "wxid_demouser000322"
             db_storage_dir = wxid_dir / "db_storage"
             db_storage_dir.mkdir(parents=True, exist_ok=True)
 
-            class _FakeResponse:
-                status_code = 200
-
-                @staticmethod
-                def json():
-                    return {
-                        "xorKey": "138",
-                        "aesKey": "c3f3366e23628242",
-                        "nickName": "demo",
-                    }
-
-            class _FakeAsyncClient:
-                def __init__(self, *args, **kwargs):
-                    pass
-
-                async def __aenter__(self):
-                    return self
-
-                async def __aexit__(self, exc_type, exc, tb):
-                    return False
-
-                async def post(self, url, data=None, files=None):
-                    self.last_url = url
-                    self.last_data = data
-                    self.last_files = files
-                    return _FakeResponse()
-
             with mock.patch.object(
                 key_service,
                 "_resolve_account_dir",
                 side_effect=AssertionError("should not require decrypted account dir"),
-            ), mock.patch.object(
-                key_service,
-                "get_wechat_internal_global_config",
-                side_effect=[b"global-config", b"crc-bytes"],
-            ), mock.patch.object(
-                key_service.httpx,
-                "AsyncClient",
-                _FakeAsyncClient,
-            ), mock.patch.object(
-                key_service,
-                "upsert_account_keys_in_store",
-            ) as upsert_mock:
-                result = asyncio.run(
-                    key_service.fetch_and_save_remote_keys(
-                        "wxid_demouser000322",
-                        db_storage_path=str(db_storage_dir),
-                    )
+            ) as resolve_account:
+                folder = key_service._resolve_wxid_dir_for_image_key(
+                    "wxid_demouser000322", db_storage_path=str(db_storage_dir)
                 )
 
-        self.assertEqual(result["wxid"], "wxid_demouser000322")
-        self.assertEqual(result["xor_key"], "0x8A")
-        self.assertEqual(result["aes_key"], "c3f3366e23628242")
-        upsert_mock.assert_called_once_with(
-            account="wxid_demouser000322",
-            image_xor_key="0x8A",
-            image_aes_key="c3f3366e23628242",
-            image_key_verified=False,
-            image_key_source="remote_api",
-        )
-        self.assertEqual(result["source"], "remote_api")
-        self.assertFalse(result["verified"])
+        self.assertEqual(folder, wxid_dir)
+        resolve_account.assert_not_called()
 
 
 if __name__ == "__main__":

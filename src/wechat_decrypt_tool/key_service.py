@@ -1,5 +1,4 @@
 # import sys
-# import requests
 
 from .platform_support import is_macos, is_windows
 
@@ -22,7 +21,6 @@ import random
 import logging
 import asyncio
 import importlib
-import httpx
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
@@ -1143,16 +1141,12 @@ async def get_image_key_integrated_workflow(
         wxid_dir: Optional[str] = None,
         db_storage_path: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Resolve image keys locally with real V2 validation before remote fallback."""
-    resolved_wxid_dir: Optional[Path] = None
-    try:
-        resolved_wxid_dir = _resolve_wxid_dir_for_image_key(
-            account,
-            wxid_dir=wxid_dir,
-            db_storage_path=db_storage_path,
-        )
-    except Exception as error:
-        logger.info("[image_key] 无法预先解析目标账号目录，将保留远端兜底: %s", str(error))
+    """Keep account identifiers and configuration local during image key lookup."""
+    resolved_wxid_dir = _resolve_wxid_dir_for_image_key(
+        account,
+        wxid_dir=wxid_dir,
+        db_storage_path=db_storage_path,
+    )
 
     canonical_account = (
         resolved_wxid_dir.name if resolved_wxid_dir is not None else str(account or "").strip()
@@ -1311,52 +1305,7 @@ async def get_image_key_integrated_workflow(
                     source="native_v2_verified",
                 )
 
-    logger.info("[image_key] 本地验真未命中，最后尝试远程 API 解析")
-    remote_result = await fetch_and_save_remote_keys(
-        account,
-        wxid_dir=wxid_dir,
-        db_storage_path=db_storage_path,
-        persist=False,
-    )
-    normalized_remote = _normalize_complete_image_key_payload(remote_result)
-    if normalized_remote is None:
-        raise RuntimeError("远程 API 返回了不完整或格式无效的图片密钥")
-    remote_xor, remote_aes = normalized_remote
-
-    if resolved_wxid_dir is not None and template_scan is not None and template_scan.templates:
-        if not verify_key_pair(
-            remote_xor,
-            remote_aes,
-            template_scan,
-            require_xor_match=True,
-        ):
-            raise RuntimeError("远程 API 返回的图片密钥未通过本地 V2 图片验真")
-        matched_wxid = str(remote_result.get("wxid") or canonical_account).strip()
-        _persist_verified_image_keys(
-            canonical_account=canonical_account,
-            request_account=account,
-            source_wxid_dir=resolved_wxid_dir,
-            matched_wxid=matched_wxid,
-            xor_key=remote_xor,
-            aes_key=remote_aes,
-            source="remote_v2_verified",
-        )
-        return _verified_image_key_result(
-            canonical_account=canonical_account,
-            matched_wxid=matched_wxid,
-            xor_key=remote_xor,
-            aes_key=remote_aes,
-            source="remote_v2_verified",
-        )
-
-    result = dict(remote_result)
-    result.update({
-        "xor_key": f"0x{remote_xor:02X}",
-        "aes_key": remote_aes,
-        "source": "remote_api",
-        "verified": False,
-    })
-    return result
+    raise RuntimeError("未能在本地验证图片密钥，请手动填写。")
 
 
 async def get_image_key_memory_workflow(
@@ -1423,95 +1372,3 @@ async def get_image_key_memory_workflow(
     )
     result.update({"pid": resolution.pid, "encoding": resolution.encoding})
     return result
-
-
-async def fetch_and_save_remote_keys(
-        account: Optional[str] = None,
-        *,
-        wxid_dir: Optional[str] = None,
-        db_storage_path: Optional[str] = None,
-        persist: bool = True,
-) -> Dict[str, Any]:
-    wx_id_dir = _resolve_wxid_dir_for_image_key(
-        account,
-        wxid_dir=wxid_dir,
-        db_storage_path=db_storage_path,
-    )
-    wxid = wx_id_dir.name
-
-    url = "https://view.free.c3o.re/api/key"
-    data = {"weixinIDFolder": wxid}
-
-    logger.info(
-        "[image_key] 准备请求远程密钥：request_account=%s resolved_account=%s wxid_dir=%s db_storage_path=%s",
-        str(account or "").strip(),
-        wxid,
-        str(wx_id_dir),
-        str(db_storage_path or "").strip(),
-    )
-
-    try:
-        blob1_bytes = get_wechat_internal_global_config(wx_id_dir, file_name1="global_config")
-        blob2_bytes = get_wechat_internal_global_config(wx_id_dir, file_name1="global_config.crc")
-    except Exception as e:
-        raise RuntimeError(f"读取微信内部文件失败: {e}")
-    logger.info(
-        "[image_key] 远程请求输入文件已读取：wxid=%s global_config_bytes=%s crc_bytes=%s",
-        wxid,
-        len(blob1_bytes),
-        len(blob2_bytes),
-    )
-
-    files = {
-        'fileBytes': ('file', blob1_bytes, 'application/octet-stream'),
-        'crcBytes': ('file.crc', blob2_bytes, 'application/octet-stream'),
-    }
-
-    async with httpx.AsyncClient(timeout=30) as client:
-        logger.info("[image_key] 向云端 API 发送请求：url=%s wxid=%s", url, wxid)
-        response = await client.post(url, data=data, files=files)
-
-    if response.status_code != 200:
-        raise RuntimeError(f"云端服务器错误: {response.status_code} - {response.text[:100]}")
-
-    config = response.json()
-    if not config:
-        raise RuntimeError("云端解析失败: 返回数据为空")
-    logger.info(
-        "[image_key] 收到远程响应：status_code=%s keys=%s nick_name=%s",
-        response.status_code,
-        _key_payload_log_metadata(config),
-        str(config.get("nickName", config.get("nick_name", ""))),
-    )
-
-    normalized = _normalize_complete_image_key_payload({
-        "xor_key": config.get("xorKey", config.get("xor_key")),
-        "aes_key": config.get("aesKey", config.get("aes_key")),
-    })
-    if normalized is None:
-        raise RuntimeError("云端解析失败: 返回的 XOR/AES 密钥不完整或格式无效")
-    xor_int, aes_val = normalized
-    xor_hex_str = f"0x{xor_int:02X}"
-
-    if persist:
-        upsert_account_keys_in_store(
-            account=wxid,
-            image_xor_key=xor_hex_str,
-            image_aes_key=aes_val,
-            image_key_verified=False,
-            image_key_source="remote_api",
-        )
-        logger.info(
-            "[image_key] 远程候选已按未验真状态保存：account=%s keys=%s",
-            wxid,
-            _key_payload_log_metadata({"xor_key": xor_hex_str, "aes_key": aes_val}),
-        )
-
-    return {
-        "wxid": wxid,
-        "xor_key": xor_hex_str,
-        "aes_key": aes_val,
-        "nick_name": config.get("nickName", config.get("nick_name", "")),
-        "source": "remote_api",
-        "verified": False,
-    }
