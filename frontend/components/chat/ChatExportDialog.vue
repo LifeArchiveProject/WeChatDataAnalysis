@@ -267,6 +267,9 @@
                   <input v-model="exportEndLocal" type="datetime-local" />
                 </label>
               </div>
+              <p v-if="exportOutputMode === 'folder' && !exportResetBaseline" class="chat-export-incremental-card__hint">
+                更新已有目录时，请保持原开始时间。结束时间可延后，留空可持续追加新消息。
+              </p>
             </div>
 
             <div v-if="exportOutputMode === 'zip'" class="chat-export-output-section">

@@ -79,6 +79,8 @@ class TestChatIncrementalExport(unittest.TestCase):
         include_media: bool = False,
         missing_files=None,
         baseline=None,
+        start_time=None,
+        end_time=None,
     ):
         selected_usernames = list(usernames or ([username] if username else []))
         job = manager.create_job(
@@ -87,8 +89,8 @@ class TestChatIncrementalExport(unittest.TestCase):
             scope="selected",
             usernames=selected_usernames,
             export_format=export_format,
-            start_time=None,
-            end_time=None,
+            start_time=start_time,
+            end_time=end_time,
             include_hidden=False,
             include_official=False,
             include_media=include_media,
@@ -881,6 +883,89 @@ class TestChatIncrementalExport(unittest.TestCase):
                     os.environ.pop("WECHAT_TOOL_DATA_DIR", None)
                 else:
                     os.environ["WECHAT_TOOL_DATA_DIR"] = previous
+
+    def test_extend_end_time_preserves_history_and_retries_all_formats(self):
+        from wechat_decrypt_tool import chat_incremental_export as inc
+
+        for fmt in ("json", "txt", "excel", "html"):
+            with self.subTest(fmt=fmt), TemporaryDirectory() as td, mock.patch.dict(
+                os.environ, {"WECHAT_TOOL_DATA_DIR": td}
+            ):
+                root = Path(td)
+                account, user = "wxid_incremental", "wxid_friend"
+                account_dir = self._prepare_account(root, account=account, username=user)
+                self._insert_message_rows(account_dir, user, [
+                    (8, 1008, 1, 8, 2, 1735689608, "新增消息", None),
+                    (9, 1009, 1, 9, 2, 1735689609, "再下一条", None),
+                ])
+                manager = self._reload_export_modules().CHAT_EXPORT_MANAGER
+                folder = root / "exports" / "聊天增量测试"
+                state = folder / inc.STATE_FILE_NAME
+
+                def export(end, start=1735689601, types=None):
+                    job = self._create_folder_job(
+                        manager, account=account, username=user, output_dir=root / "exports",
+                        export_format=fmt, start_time=start, end_time=end, message_types=types,
+                    )
+                    self.assertEqual(job.status, "done", msg=job.error)
+                    return job.incremental
+
+                self.assertEqual(export(1735689607)["messagesAdded"], 1)
+                original = state.read_bytes()
+                for options in ({"start": 1735689606}, {"end": 1735689606}, {"types": ["text", "image"]}):
+                    with self.assertRaises(inc.ChatIncrementalError) as caught:
+                        export(**{"end": 1735689608, **options})
+                    self.assertEqual(caught.exception.code, "incremental_config_mismatch")
+                    if "types" not in options:
+                        self.assertIn("时间范围", str(caught.exception))
+                    self.assertEqual(state.read_bytes(), original)
+
+                self.assertEqual(export(1735689608)["messagesAdded"], 1)
+                self.assertEqual(export(1735689608)["messagesAdded"], 0)
+                saved = json.loads(state.read_text(encoding="utf-8"))
+                self.assertEqual(saved["config"]["endTime"], 1735689608)
+                self.assertEqual(saved["configFingerprint"], inc.config_fingerprint(saved["config"]))
+                self.assertEqual(next(iter(saved["conversations"].values()))["messageCount"], 2)
+                self.assertEqual(export(None)["messagesAdded"], 1)
+                self.assertEqual(export(None)["messagesAdded"], 0)
+                if fmt == "json":
+                    payload = json.loads(self._managed_message_file(folder, "json").read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        [row["content"] for row in payload["messages"]],
+                        ["普通文本消息", "新增消息", "再下一条"],
+                    )
+                with self.assertRaises(inc.ChatIncrementalError):
+                    export(1735689609)
+
+    def test_browser_persists_end_extension_even_without_new_rows(self):
+        from wechat_decrypt_tool import chat_incremental_export as inc
+
+        with TemporaryDirectory() as td, mock.patch.dict(os.environ, {"WECHAT_TOOL_DATA_DIR": td}):
+            account, user = "wxid_incremental", "wxid_friend"
+            self._prepare_account(Path(td), account=account, username=user)
+            manager = self._reload_export_modules().CHAT_EXPORT_MANAGER
+
+            def export(end, baseline=None):
+                job = self._create_folder_job(
+                    manager, account=account, username=user, output_dir=None,
+                    end_time=end, baseline=baseline, message_types=["text", "location"] if baseline else ["text"],
+                )
+                self.assertEqual(job.status, "done", msg=job.error)
+                saved = json.loads((job.staging_dir / inc.STATE_FILE_NAME).read_text(encoding="utf-8"))
+                manager.commit_staged_files(job.export_id)
+                return saved, job.change_manifest["state"]["unchanged"]
+
+            first, _ = export(1735689610)
+            second, unchanged = export(1735689620, first)
+            self.assertFalse(unchanged)
+            self.assertEqual(second["config"]["endTime"], 1735689620)
+            self.assertEqual(second["config"]["messageTypes"], ["text"])
+            self.assertEqual(second["configFingerprint"], inc.config_fingerprint(second["config"]))
+            _, unchanged = export(1735689620, second)
+            self.assertTrue(unchanged)
+            second["config"]["endTime"] = 1735689615
+            with self.assertRaises(inc.ChatIncrementalError):
+                export(1735689630, second)
 
     def test_new_message_then_history_repair(self):
         with TemporaryDirectory() as td:

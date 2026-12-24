@@ -146,6 +146,57 @@ def _config_without_location(config: dict[str, Any]) -> Optional[dict[str, Any]]
     return {**config, "messageTypes": kept}
 
 
+def _time_label(value: Optional[int]) -> str:
+    if value is None:
+        return "留空"
+    try:
+        return datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+    except (ValueError, OverflowError, OSError):
+        return str(value)
+
+
+def _compatible_folder_config(
+    config: dict[str, Any], old_state: dict[str, Any]
+) -> tuple[dict[str, Any], bool]:
+    """旧目录只允许向后延长截止时间，重写会话时仍读完整历史。"""
+    old_hash = str(old_state.get("configFingerprint") or "")
+    old = old_state.get("config")
+
+    # 保留早期目录只缺“位置”类型、甚至只保存指纹的兼容路径。
+    for skipped, candidate in ((False, config), (True, _config_without_location(config))):
+        if candidate is None:
+            continue
+        if skipped and config_fingerprint(candidate) == old_hash:
+            return candidate, skipped
+        if not isinstance(old, dict) or "startTime" not in old or "endTime" not in old:
+            continue
+        old_start, old_end = old["startTime"], old["endTime"]
+        original = {**candidate, "startTime": old_start, "endTime": old_end}
+        if original != old or config_fingerprint(original) != old_hash:
+            continue
+        if any(value is not None and type(value) is not int for value in (old_start, old_end)):
+            continue
+        new_end = candidate["endTime"]
+        if candidate["startTime"] == old_start and old_end is not None and (
+            new_end is None or new_end > old_end
+        ):
+            return candidate, skipped
+
+        end_hint = (
+            "结束时间请继续留空。" if old_end is None
+            else f"原结束时间（{_time_label(old_end)}）可保留、延后或留空。"
+        )
+        raise ChatIncrementalError(
+            "incremental_config_mismatch",
+            f"时间范围与增量目录不一致。请保持原开始时间（{_time_label(old_start)}）。"
+            f"{end_hint}缩小范围请使用新目录。",
+        )
+    raise ChatIncrementalError(
+        "incremental_config_mismatch",
+        "导出格式或筛选配置与该增量目录不一致，请选择新目录或重置后完整重建。",
+    )
+
+
 def conversation_key(*, salt: str, username: str) -> str:
     payload = f"{str(salt or '')}\0{str(username or '')}".encode("utf-8", errors="replace")
     return hashlib.sha256(payload).hexdigest()
@@ -429,17 +480,8 @@ def prepare_folder_context(
             raise ChatIncrementalError("incremental_account_mismatch", "该增量目录属于其他微信账号，请选择新目录。")
         baseline_hash = str(old_state.get("configFingerprint") or "")
         if baseline_hash != desired_hash and not reset_baseline:
-            # “位置”是导出面板后来补上的类型，而且默认勾选。基线只差这一项时沿用基线的类型清单，
-            # 已导出的历史与后续追加保持同一口径；需要位置消息时重置基线即可。
-            baseline_config = _config_without_location(config)
-            if baseline_config is None or config_fingerprint(baseline_config) != baseline_hash:
-                raise ChatIncrementalError(
-                    "incremental_config_mismatch",
-                    "导出格式或筛选配置与该增量目录不一致，请选择新目录或重置后完整重建。",
-                )
-            config = baseline_config
-            desired_hash = baseline_hash
-            location_type_skipped = True
+            config, location_type_skipped = _compatible_folder_config(config, old_state)
+            desired_hash = config_fingerprint(config)
 
     if reset_baseline:
         if old_state and not owned:
@@ -486,6 +528,8 @@ def prepare_folder_context(
         missing_files=missing,
         reset_baseline=bool(reset_baseline),
         location_type_skipped=location_type_skipped,
+        # 即使新时段没有消息，也必须保存截止时间，浏览器端不能跳过基线写入。
+        metadata_changed=owned and desired_hash != old_state.get("configFingerprint"),
     )
 
 
